@@ -38,14 +38,18 @@ namespace Glance
         float scale = 1f;
         int gen;
         bool active;
-        Rectangle rcOpen, rcClose;
-        int hot;       // 0 none, 1 open, 2 close
+        Rectangle rcOpen, rcClose, rcPin;
+        int hot;       // 0 none, 1 open, 2 close, 3 pin
         int pressed;   // which button the mouse went down on
         bool viewCapture;
         Point dragFrom; bool dragArmed;   // a press on the preview body that may turn into dragging the file out
         Rectangle rcGrab;   // the file's icon and name in the header: a handle for dragging the file out
         string toast; readonly Timer toastTimer = new Timer();
         bool rotating;
+        bool pinned;     // stays open when you switch to another app
+        bool anywhere;   // opened with the clipboard hotkey, not from an Explorer selection
+        bool sizing;     // the user is dragging an edge
+        Size sizeAtStart;
 
         // Window animation. The laid-out position is 'target'; while opening, the window sits a little below it.
         readonly Stopwatch animClock = new Stopwatch();
@@ -90,8 +94,20 @@ namespace Glance
 
         // ---------------------------------------------------------------- session
 
+        public bool IsOpen { get { return active; } }
+
+        /// <summary>Opened by the clipboard hotkey, over whatever app is in front. It stays until Esc, the hotkey or close.</summary>
+        public void OpenAnywhere(string path, IntPtr foreground)
+        {
+            Open(path, foreground);
+            anywhere = true;
+            if (hook != null) hook.AnywhereMode = true;
+        }
+
         public void Open(string path, IntPtr explorer)
         {
+            anywhere = false;
+            if (hook != null) hook.AnywhereMode = false;
             IntPtr mon = Native.MonitorFromWindow(explorer, 2);
             Native.MONITORINFO mi = new Native.MONITORINFO();
             mi.cbSize = System.Runtime.InteropServices.Marshal.SizeOf(typeof(Native.MONITORINFO));
@@ -106,7 +122,7 @@ namespace Glance
         public void OpenAt(string path, Rectangle area, float dpiScale)
         {
             bool dark = ForceDark ?? Theme.SystemDark();
-            if (T == null || T.Dark != dark || T.Scale != dpiScale)
+            if (T == null || T.Dark != dark || T.Scale != dpiScale || T.TextScale != Settings.TextScale)
             {
                 if (T != null) T.Dispose();
                 T = new Theme(dark, dpiScale);
@@ -130,7 +146,8 @@ namespace Glance
             gen++;
             if (req != null) req.Cancelled = true;
             showTimer.Stop(); graceTimer.Stop(); stallTimer.Stop(); pollTimer.Stop(); nudgeTimer.Stop(); fadeTimer.Stop();
-            if (hook != null) { hook.PreviewVisible = false; hook.RotatableShowing = false; }
+            if (hook != null) { hook.PreviewVisible = false; hook.RotatableShowing = false; hook.AnywhereMode = false; }
+            pinned = false; anywhere = false;
             currentPath = null;
             dragArmed = false;
             toastTimer.Stop(); toast = null;
@@ -169,10 +186,10 @@ namespace Glance
         /// <summary>Keep the preview on whatever Explorer has selected; close when Explorer is left.</summary>
         void Follow()
         {
-            if (!active) return;
+            if (!active || anywhere) return;
             IntPtr fg = Native.GetForegroundWindow();
             if (fg == Handle || fg == IntPtr.Zero) return;
-            if (!KeyHook.IsExplorerWindow(fg)) { ClosePreview(); return; }
+            if (!KeyHook.IsExplorerWindow(fg)) { if (!pinned) ClosePreview(); return; }
             string p = ExplorerSelection.GetSelectedPath(fg);
             if (p != null && !string.Equals(p, currentPath, StringComparison.OrdinalIgnoreCase)) LoadPath(p);
         }
@@ -305,10 +322,14 @@ namespace Glance
 
         void Relayout()
         {
-            if (view == null) return;
+            if (view == null || sizing) return;
             Size max = req != null ? req.MaxContent : new Size(workArea.Width / 2, workArea.Height / 2);
             Size c = view.Preferred(max);
             int w = c.Width, h = view.FullBleed ? c.Height : c.Height + HeaderH + FooterH;
+            if (Settings.PreviewWidth > 0 && Settings.PreviewHeight > 0 && !SnapshotMode)
+            {
+                w = T.S(Settings.PreviewWidth); h = T.S(Settings.PreviewHeight);   // a size the user chose by dragging an edge
+            }
             w = Math.Min(w, workArea.Width - T.S(40)); h = Math.Min(h, workArea.Height - T.S(40));
             Rectangle b = new Rectangle(workArea.Left + (workArea.Width - w) / 2, workArea.Top + (workArea.Height - h) / 2, w, h);
             if (SnapshotMode) b.Location = new Point(-32000, -32000);
@@ -376,17 +397,52 @@ namespace Glance
                     m.Result = new IntPtr(Native.MA_NOACTIVATE);
                     return;
                 case Native.WM_NCLBUTTONDBLCLK:
+                    // Double-clicking the title bar goes back to sizing each preview to fit its file.
+                    if (Settings.PreviewWidth > 0)
+                    {
+                        Settings.PreviewWidth = Settings.PreviewHeight = 0;
+                        Settings.Save();
+                        Relayout();
+                        Toast("Size fits each file again");
+                    }
                     return;
+                case 0x0231: /*WM_ENTERSIZEMOVE*/
+                    sizing = true; sizeAtStart = Size;
+                    break;
+                case 0x0232: /*WM_EXITSIZEMOVE*/
+                    sizing = false;
+                    if (Size != sizeAtStart && T != null)
+                    {
+                        // Remember the size, in device-independent pixels, for every preview from now on.
+                        Settings.PreviewWidth = (int)Math.Round(Width / T.Scale);
+                        Settings.PreviewHeight = (int)Math.Round(Height / T.Scale);
+                        Settings.Save();
+                        Rectangle b = Bounds;
+                        target = b;
+                    }
+                    break;
                 case Native.WM_NCHITTEST:
                     if (T != null)
                     {
                         long l = m.LParam.ToInt64();
                         Point p = PointToClient(new Point((short)(l & 0xFFFF), (short)((l >> 16) & 0xFFFF)));
-                        if (p.Y < HeaderH && !rcOpen.Contains(p) && !rcClose.Contains(p) && !rcGrab.Contains(p)) { m.Result = new IntPtr(Native.HTCAPTION); return; }
+                        int edge = SizingEdge(p);
+                        if (edge != 0 && !SnapshotMode) { m.Result = new IntPtr(edge); return; }
+                        if (p.Y < HeaderH && !rcOpen.Contains(p) && !rcClose.Contains(p) && !rcPin.Contains(p) && !rcGrab.Contains(p)) { m.Result = new IntPtr(Native.HTCAPTION); return; }
                     }
                     break;
             }
             base.WndProc(ref m);
+        }
+
+        /// <summary>The resize hit-test code for a point near the window's edge, or 0.</summary>
+        int SizingEdge(Point p)
+        {
+            int b = T.S(6), w = ClientSize.Width, h = ClientSize.Height;
+            bool l = p.X < b, r = p.X >= w - b, t = p.Y < b, d = p.Y >= h - b;
+            if (t && l) return 13; if (t && r) return 14; if (d && l) return 16; if (d && r) return 17;   // corners
+            if (l) return 10; if (r) return 11; if (t) return 12; if (d) return 15;
+            return 0;
         }
 
         // ---------------------------------------------------------------- painting
@@ -412,10 +468,12 @@ namespace Glance
         {
             int bh = T.S(30), top = (HeaderH - bh) / 2;
             rcClose = new Rectangle(ClientSize.Width - T.S(8) - T.S(36), top, T.S(36), bh);
+            rcPin = anywhere ? Rectangle.Empty : new Rectangle(rcClose.Left - T.S(2) - T.S(36), top, T.S(36), bh);
+            int left = rcPin.IsEmpty ? rcClose.Left : rcPin.Left;
             if (!view.Meta.Exists || view.Meta.Icon == null && view.Meta.TypeName == "") { rcOpen = Rectangle.Empty; return; }
             int tw = TextRenderer.MeasureText(OpenLabel, T.Label, Size.Empty, Plain).Width;
             int bw = Math.Min(tw + T.S(14) + T.S(8) + T.S(11) + T.S(14), ClientSize.Width / 2);
-            rcOpen = new Rectangle(rcClose.Left - T.S(4) - bw, top, bw, bh);
+            rcOpen = new Rectangle(left - T.S(4) - bw, top, bw, bh);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -455,7 +513,7 @@ namespace Glance
                     g.PixelOffsetMode = PixelOffsetMode.Default;
                     x += isz + T.S(10);
                 }
-                int titleRight = (rcOpen.IsEmpty ? rcClose.Left : rcOpen.Left) - T.S(12);
+                int titleRight = (!rcOpen.IsEmpty ? rcOpen.Left : !rcPin.IsEmpty ? rcPin.Left : rcClose.Left) - T.S(12);
                 int nameW = TextRenderer.MeasureText(view.Meta.Name ?? "", T.Title, Size.Empty, Plain).Width;
                 rcGrab = view.Meta.Exists ? Rectangle.FromLTRB(T.S(6), T.S(4), Math.Min(titleRight, x + nameW) + T.S(6), hh - T.S(4)) : Rectangle.Empty;
                 TextRenderer.DrawText(g, view.Meta.Name ?? "", T.Title, new Rectangle(x, 0, titleRight - x, hh - 1), T.Text,
@@ -471,6 +529,7 @@ namespace Glance
             }
 
             if (!rcOpen.IsEmpty) PaintOpenButton(g);
+            PaintPinButton(g);
             PaintCloseButton(g);
             if (toast != null) PaintToast(g);
         }
@@ -526,6 +585,22 @@ namespace Glance
                 Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
         }
 
+        /// <summary>The pin: keeps the preview open when you switch to another app. Filled while pinned.</summary>
+        void PaintPinButton(Graphics g)
+        {
+            if (rcPin.IsEmpty) return;
+            if (hot == 3 || pinned)
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath p = Theme.RoundRect(rcPin, T.S(4)))
+                using (SolidBrush fill = new SolidBrush(pressed == 3 ? T.Pressed : T.Hover))
+                    g.FillPath(fill, p);
+                g.SmoothingMode = SmoothingMode.Default;
+            }
+            TextRenderer.DrawText(g, pinned ? "\uE841" : "\uE718", T.Glyph, rcPin, pinned ? T.Accent : hot == 3 ? T.Text : T.Text2,
+                Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine);
+        }
+
         void PaintCloseButton(Graphics g)
         {
             if (hot == 2)
@@ -545,7 +620,7 @@ namespace Glance
         protected override void OnMouseMove(MouseEventArgs e)
         {
             if (view == null || !active) return;
-            int h = rcOpen.Contains(e.Location) ? 1 : rcClose.Contains(e.Location) ? 2 : 0;
+            int h = HitButton(e.Location);
             if (h != hot) { hot = h; Invalidate(); }
             if (viewCapture) view.MouseMove(e.Location);
             else if (dragArmed && (e.Button & MouseButtons.Left) != 0)
@@ -565,7 +640,7 @@ namespace Glance
         protected override void OnMouseDown(MouseEventArgs e)
         {
             if (view == null || !active || e.Button != MouseButtons.Left) return;
-            int h = rcOpen.Contains(e.Location) ? 1 : rcClose.Contains(e.Location) ? 2 : 0;
+            int h = HitButton(e.Location);
             if (h != 0) { pressed = h; hot = h; Capture = true; Invalidate(); return; }
             if (view.MouseDown(e.Location)) { viewCapture = true; Capture = true; return; }
             if (currentPath != null && view.Meta.Exists) { dragArmed = true; dragFrom = e.Location; }
@@ -584,9 +659,19 @@ namespace Glance
                 if (!active) return;
                 if (p == 1 && rcOpen.Contains(e.Location)) OpenFile();
                 else if (p == 2 && rcClose.Contains(e.Location)) ClosePreview();
+                else if (p == 3 && rcPin.Contains(e.Location))
+                {
+                    pinned = !pinned;
+                    Toast(pinned ? "Pinned: stays open in other apps" : "Unpinned");
+                }
                 return;
             }
             if (viewCapture) { viewCapture = false; Capture = false; if (view != null) view.MouseUp(); }
+        }
+
+        int HitButton(Point p)
+        {
+            return rcOpen.Contains(p) ? 1 : rcClose.Contains(p) ? 2 : rcPin.Contains(p) ? 3 : 0;
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)

@@ -155,6 +155,7 @@ namespace Glance
             StopRunning();
             try { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, true)) if (k != null) k.DeleteValue(RunName, false); } catch { }
             try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false); } catch { }
+            Settings.Erase();
             try { if (File.Exists(Shortcut)) File.Delete(Shortcut); } catch { }
 
             if (IsInstalledCopy)

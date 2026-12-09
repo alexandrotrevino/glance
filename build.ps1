@@ -26,7 +26,9 @@ $ver4 = "$Version.0"
 $refs = @(
     'System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
     'System.IO.Compression.dll', 'System.Xml.dll', 'System.Runtime.dll', 'System.Runtime.WindowsRuntime.dll',
-    'System.Runtime.InteropServices.WindowsRuntime.dll'
+    'System.Runtime.InteropServices.WindowsRuntime.dll',
+    # UI Automation, to read the selected item in Open and Save dialogs (they are not reachable through the shell)
+    'WPF\UIAutomationClient.dll', 'WPF\UIAutomationTypes.dll', 'WPF\WindowsBase.dll'
 ) | ForEach-Object { "/r:$(Join-Path $fw $_)" }
 # The Windows PDF engine is described by Windows.winmd, which comes with the Windows SDK.
 # It is only needed to compile; at run time Windows supplies the engine itself.

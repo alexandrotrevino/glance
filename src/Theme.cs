@@ -13,6 +13,7 @@ namespace Glance
     {
         public readonly bool Dark;
         public readonly float Scale;
+        public readonly float TextScale;   // the user's text size for text and code previews
 
         /// <summary>
         /// Bg: the content surface. Chrome: header and footer. Well: the backdrop behind pages and pictures.
@@ -25,7 +26,7 @@ namespace Glance
 
         public Theme(bool dark, float scale)
         {
-            Dark = dark; Scale = scale;
+            Dark = dark; Scale = scale; TextScale = Settings.TextScale;
             // Neutrals follow Windows 11's own surfaces (Mica-like greys) so the window sits naturally beside Explorer.
             if (dark)
             {
@@ -54,7 +55,7 @@ namespace Glance
             Body = Px(text, 13.5f);
             Label = Px(text, 12.5f);
             Small = Px(text, 12f);
-            Mono = Px(Pick("Cascadia Mono", "Consolas"), 13f);
+            Mono = Px(Pick("Cascadia Mono", "Consolas"), 13f * TextScale);
             string icons = Pick("Segoe Fluent Icons", "Segoe MDL2 Assets");
             Glyph = Px(icons, 10f);
             GlyphSmall = Px(icons, 11f);

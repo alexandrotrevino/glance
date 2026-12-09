@@ -17,6 +17,8 @@ namespace Glance
         public volatile bool PreviewVisible;
         /// <summary>True while the preview shows a picture that the shell can rotate, so R means "rotate".</summary>
         public volatile bool RotatableShowing;
+        /// <summary>True while a preview opened with the clipboard hotkey is up: Esc closes it from any app.</summary>
+        public volatile bool AnywhereMode;
         public IntPtr PreviewHwnd;
 
         public Action<IntPtr> SpacePressed;      // Explorer window handle
@@ -99,7 +101,7 @@ namespace Glance
                 IntPtr fg = Native.GetForegroundWindow();
                 if (vk == VK_ESCAPE)
                 {
-                    if (fg == PreviewHwnd || IsFileListFocused(fg))
+                    if (fg == PreviewHwnd || AnywhereMode || IsFileListFocused(fg))
                     {
                         swallowUpVk = vk;
                         Fire(CloseRequested);
@@ -144,7 +146,7 @@ namespace Glance
                 if (alt && !shift) { swallowUpVk = vk; Fire(CopyTextRequested); return true; }
                 return false;
             }
-            if (vk == VK_R && RotatableShowing && alt && !ctrl)
+            if (vk == VK_R && RotatableShowing && Settings.RotateKeys && alt && !ctrl)
             {
                 swallowUpVk = vk;
                 // Explorer saw Alt go down but will never see the R. Without another key in between, releasing Alt
@@ -170,7 +172,20 @@ namespace Glance
         public static bool IsExplorerWindow(IntPtr hwnd)
         {
             string c = Native.ClassName(hwnd);
-            return c == "CabinetWClass" || c == "ExploreWClass" || c == "Progman" || c == "WorkerW";
+            if (c == "CabinetWClass" || c == "ExploreWClass" || c == "Progman" || c == "WorkerW") return true;
+            return c == "#32770" && Settings.Dialogs && IsFileDialog(hwnd);
+        }
+
+        /// <summary>An Open or Save dialog: a standard dialog that hosts a shell file list.</summary>
+        public static bool IsFileDialog(IntPtr hwnd)
+        {
+            bool found = false;
+            Native.EnumChildWindows(hwnd, delegate(IntPtr h, IntPtr l)
+            {
+                if (Native.ClassName(h) == "SHELLDLL_DefView") { found = true; return false; }
+                return true;
+            }, IntPtr.Zero);
+            return found;
         }
 
         /// <summary>

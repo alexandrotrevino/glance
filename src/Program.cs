@@ -190,11 +190,14 @@ namespace Glance
         readonly EventWaitHandle exitEvent, showEvent;
         PreviewForm form;
         MenuItem startupItem;
+        HotkeyWindow hotkeys;
+        SettingsForm settingsForm;
 
         public App()
         {
             ui = new WindowsFormsSynchronizationContext();
             SynchronizationContext.SetSynchronizationContext(ui);
+            Settings.Load();
 
             // The hook thread only ever posts here; all real work happens on the UI or loader threads.
             hook.SpacePressed = delegate(IntPtr fg) { ui.Post(delegate { OnSpace(fg); }, null); };
@@ -212,6 +215,8 @@ namespace Glance
                 new MenuItem("Glance " + Setup.Short(Setup.ThisVersion) + " — press Space in File Explorer") { Enabled = false },
                 new MenuItem("-"),
                 startupItem,
+                new MenuItem("Settings…", delegate { ShowSettings(); }),
+                new MenuItem("-"),
                 new MenuItem("Exit", delegate { ExitThread(); })
             });
             menu.Popup += delegate { startupItem.Checked = StartupEnabled(); };
@@ -219,6 +224,11 @@ namespace Glance
             tray.Text = "Glance — press Space in File Explorer to preview";
             using (Bitmap b = AppIcon.Draw(SystemInformation.SmallIconSize.Width)) tray.Icon = Icon.FromHandle(b.GetHicon());
             tray.Visible = true;
+            tray.DoubleClick += delegate { ShowSettings(); };
+
+            hotkeys = new HotkeyWindow();
+            hotkeys.Pressed = OnClipboardHotkey;
+            RegisterHotkey(false);
 
             // Opening Glance again (Start menu, or the exe) while it runs: say where it is instead of doing nothing.
             showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Setup.ShowEventName);
@@ -247,17 +257,106 @@ namespace Glance
             }, null, -1, true);
         }
 
-        void OnSpace(IntPtr explorer)
+        PreviewForm EnsureForm()
         {
-            string path = ExplorerSelection.GetSelectedPath(explorer);
-            if (path == null) { KeyHook.InjectSpace(); return; }   // nothing selected: let Explorer have its space
             if (form == null)
             {
                 form = new PreviewForm(hook);
                 form.PreviewClosed = delegate { trimTimer.Stop(); trimTimer.Start(); };
             }
             trimTimer.Stop();
-            form.Open(path, explorer);
+            return form;
+        }
+
+        void ShowSettings()
+        {
+            if (settingsForm != null) { settingsForm.Activate(); return; }
+            settingsForm = new SettingsForm();
+            settingsForm.FormClosed += delegate
+            {
+                bool saved = settingsForm.DialogResult == DialogResult.OK;
+                settingsForm.Dispose();
+                settingsForm = null;
+                if (saved) RegisterHotkey(true);
+            };
+            settingsForm.Show();
+        }
+
+        void RegisterHotkey(bool tellIfTaken)
+        {
+            hotkeys.Unregister();
+            if (!Settings.ClipboardKey) return;
+            Settings.HotkeyChoice k = Settings.CurrentHotkey;
+            if (!hotkeys.Register(k.Modifiers, k.Vk) && tellIfTaken)
+                tray.ShowBalloonTip(5000, "Hotkey not available",
+                    k.Name + " is already used by another app. Choose a different one in Glance settings.", ToolTipIcon.Warning);
+        }
+
+        /// <summary>The clipboard hotkey: preview the copied file, or a copied path, from any app. Pressing it again closes.</summary>
+        void OnClipboardHotkey()
+        {
+            if (form != null && form.IsOpen) { form.ClosePreview(); return; }
+            string[] candidates = ClipboardPaths();
+            IntPtr fg = Native.GetForegroundWindow();
+            if (candidates.Length == 0) { Nothing(); return; }
+            // Checking a path can block for seconds (an offline network share), so never on this thread.
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string found = null;
+                foreach (string c in candidates)
+                {
+                    try { if (File.Exists(c) || Directory.Exists(c)) { found = Path.GetFullPath(c); break; } } catch { }
+                }
+                ui.Post(delegate
+                {
+                    if (found == null) { Nothing(); return; }
+                    EnsureForm().OpenAnywhere(found, fg);
+                }, null);
+            });
+        }
+
+        void Nothing()
+        {
+            tray.ShowBalloonTip(3000, "Nothing to preview",
+                "Copy a file, or the path of a file or folder, then press " + Settings.CurrentHotkey.Name + ".", ToolTipIcon.None);
+        }
+
+        /// <summary>Copied files first, then a copied path in any of the usual spellings.</summary>
+        static string[] ClipboardPaths()
+        {
+            try
+            {
+                if (Clipboard.ContainsFileDropList())
+                {
+                    System.Collections.Specialized.StringCollection files = Clipboard.GetFileDropList();
+                    if (files.Count > 0) return new[] { files[0] };
+                }
+                if (!Clipboard.ContainsText()) return new string[0];
+                string t = Clipboard.GetText().Trim();
+                int nl = t.IndexOfAny(new[] { '\r', '\n' });
+                if (nl >= 0) t = t.Substring(0, nl).Trim();
+                t = t.Trim('"', '\'', ' ', '<', '>');
+                if (t.Length < 3 || t.Length > 32767) return new string[0];
+                if (t.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+                {
+                    Uri u;
+                    if (!Uri.TryCreate(t, UriKind.Absolute, out u) || !u.IsFile) return new string[0];
+                    t = u.LocalPath;
+                }
+                t = Environment.ExpandEnvironmentVariables(t).Replace('/', '\\');
+                // Only absolute local or network paths: a bare word on the clipboard is not a request to look at the disk.
+                bool absolute = (t.Length >= 3 && char.IsLetter(t[0]) && t[1] == ':' && t[2] == '\\') || t.StartsWith("\\\\");
+                if (!absolute || t.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return new string[0];
+                return new[] { t };
+            }
+            catch { return new string[0]; }
+        }
+
+        void OnSpace(IntPtr explorer)
+        {
+            string path = ExplorerSelection.GetSelectedPath(explorer);
+            if (path == null) { KeyHook.InjectSpace(); return; }   // nothing selected: let Explorer have its space
+            EnsureForm().Open(path, explorer);
         }
 
         static void Trim()
@@ -289,6 +388,8 @@ namespace Glance
 
         protected override void ExitThreadCore()
         {
+            hotkeys.Unregister();
+            hotkeys.DestroyHandle();
             tray.Visible = false;
             tray.Dispose();
             base.ExitThreadCore();
@@ -299,6 +400,38 @@ namespace Glance
     /// The app icon, drawn from assets\glance.svg (and assets\glance-small.svg at tray sizes), which build.ps1
     /// embeds as resources. The same drawing feeds the tray, the setup window and the exe's .ico.
     /// </summary>
+    /// <summary>A message-only window that receives the clipboard hotkey (RegisterHotKey).</summary>
+    sealed class HotkeyWindow : NativeWindow
+    {
+        const int WM_HOTKEY = 0x0312, Id = 1, MOD_NOREPEAT = 0x4000;
+        public Action Pressed;
+        bool registered;
+
+        public HotkeyWindow()
+        {
+            CreateParams cp = new CreateParams();
+            cp.Parent = new IntPtr(-3);   // HWND_MESSAGE
+            CreateHandle(cp);
+        }
+
+        public bool Register(int modifiers, int vk)
+        {
+            registered = Native.RegisterHotKey(Handle, Id, modifiers | MOD_NOREPEAT, vk);
+            return registered;
+        }
+
+        public void Unregister()
+        {
+            if (registered) { Native.UnregisterHotKey(Handle, Id); registered = false; }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == Id) { if (Pressed != null) Pressed(); return; }
+            base.WndProc(ref m);
+        }
+    }
+
     static class AppIcon
     {
         const int SmallMax = 20;   // up to here the 16 px grid version is sharper than the scaled-down large one

@@ -93,6 +93,7 @@ namespace Glance
             if (m.Exists && !m.IsDir && GoogleDrive.Handles(ext)) { GoogleDrive.Describe(m, ext); return Kind.None; }
             // Online-only cloud files are never read: that would silently download them.
             if (!m.Exists || m.IsDir || m.OnlineOnly || m.Size <= 0) return Kind.None;
+            if (Settings.IsExcluded(ext)) return Kind.None;   // the user asked for just the info card
             if (ext.Equals("pdf", StringComparison.OrdinalIgnoreCase)) return Kind.Pdf;
             if (ext.Equals("ai", StringComparison.OrdinalIgnoreCase) || ext.Equals("ait", StringComparison.OrdinalIgnoreCase))
             {
@@ -327,7 +328,7 @@ namespace Glance
             r.Host.Post(r, delegate
             {
                 m.Contains = text;
-                if (peek.Count > 0) { m.Entries = peek; m.EntriesTitle = title; }
+                if (peek.Count > 0 && Settings.Peek) { m.Entries = peek; m.EntriesTitle = title; }
                 r.Host.OnMetaChanged(m);
             });
         }
@@ -384,7 +385,7 @@ namespace Glance
                     r.Host.Post(r, delegate
                     {
                         m.Contains = contains;
-                        if (peek.Count > 0) { m.Entries = peek; m.EntriesTitle = "Recently changed"; }
+                        if (peek.Count > 0 && Settings.Peek) { m.Entries = peek; m.EntriesTitle = "Recently changed"; }
                         r.Host.OnMetaChanged(m);
                     });
                 }

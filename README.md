@@ -65,7 +65,8 @@ parse falls back to its source text, the Windows thumbnail, or the info card.
 
 ## Keys while a preview is open
 
-Explorer keeps keyboard focus the whole time, so its own keys still act on the selected file.
+Explorer keeps keyboard focus the whole time, so its own keys still act on the selected file. All of this also
+works in Open and Save dialogs.
 
 | Key | What happens |
 | --- | --- |
@@ -87,6 +88,28 @@ Rotating a JPEG only changes its orientation tag, as the Photos app does, so rot
 original file exactly. PNG and BMP pixels are turned and saved losslessly. The new file is written next to the
 original and swapped in only when complete. Read-only and online-only files are left alone.
 
+**Pin and resize.** The pin button in the title bar keeps the preview open when you switch to another app; it
+still follows your selection whenever you are back in Explorer. Drag any edge to resize: Glance remembers that size
+for every preview after it. Double-click the title bar to go back to sizing each preview to fit its file.
+
+## Preview from any app
+
+Copy a file (or the path of a file or folder, even in quotes or as a `file:///` link) anywhere, then press
+**Ctrl+Alt+Space**. Press it again, or Esc, to close. Only absolute paths are looked up, and network paths are
+checked off the UI thread so an offline share cannot freeze anything.
+
+## Settings
+
+Right-click the tray icon and choose **Settings…** (or double-click the icon) to:
+
+- turn off Alt+R rotation, folder and zip peeks, Open and Save dialog support, or the clipboard hotkey
+- pick the clipboard hotkey: Ctrl+Alt+Space, Win+Alt+Space or Ctrl+Shift+Space
+- set the text size for text and code previews
+- list file types that should only ever get the info card (for example, huge `.psd` or `.mkv` files)
+- reset a preview size you chose by dragging
+
+Settings are stored in `HKCU\Software\Glance` and removed when Glance is uninstalled.
+
 ## Startup cost
 
 At sign-in Glance installs a keyboard hook and a tray icon, and nothing else; the preview window, the PDF engine
@@ -101,7 +124,8 @@ follows typed letters within 0.9 s (Explorer's type-to-find, e.g. typing "my fil
 
 ## Limits
 
-- File open/save dialogs are not covered, only Explorer windows and the desktop.
+- In Open and Save dialogs, the folder is read from the dialog's address bar. Inside a library or a virtual
+  location (This PC, a phone, a zip opened as a folder) Space is left to the dialog.
 - It cannot see key presses while an elevated (administrator) window is in front.
 - No video playback or animated GIFs: you get a still frame.
 - PDF and text previews are read-only views with no text selection or zoom.
@@ -131,16 +155,18 @@ Compiling needs `Windows.winmd` from any Windows 10/11 SDK; running does not.
 | --- | --- |
 | `KeyHook.cs` | Low-level keyboard hook on its own thread; decides in microseconds whether Space is ours |
 | `ExplorerSelection.cs` | Finds the selected item in the active Explorer tab or on the desktop |
+| `DialogSelection.cs` | Finds the selected item in an Open or Save dialog (address bar + UI Automation) |
 | `Loader.cs` | Background loading: file facts, kind detection, text reading, folder totals and peeks, zip index |
 | `Pdf.cs` | PDF session and view (Windows.Data.Pdf) |
 | `Views.cs` | Info card, image and text views |
 | `DocViews.cs` | Reflowed document view (Word, PowerPoint, HTML) and spreadsheet grid (Excel) |
 | `Readers.cs` | Office (OOXML) and HTML readers, Google Drive shortcuts |
 | `Svg.cs` | SVG parser and GDI+ renderer |
-| `PreviewForm.cs` | The non-activating preview window, its keys, copy and drag-out |
+| `PreviewForm.cs` | The non-activating preview window, its keys, copy, drag-out, pin and resize |
 | `Rotate.cs` | Lossless quarter-turn rotation (Windows.Graphics.Imaging) |
 | `Trust.cs` | Authenticode signature check (embedded and catalog) and Mark of the Web |
-| `Program.cs` | Entry point, tray icon, startup toggle |
+| `Program.cs` | Entry point, tray icon, startup toggle, clipboard hotkey |
+| `Settings.cs`, `SettingsForm.cs` | Stored preferences and the settings window |
 | `Setup.cs` | Per-user install, upgrade and uninstall, and the install window |
 
 The app icon is `assets/glance.svg`, with `assets/glance-small.svg` drawn on the 16 px grid for the tray.
