@@ -140,35 +140,75 @@ namespace Glance
                 topmost, above, ordinaryAbove, found ? "" : " (window not found in stack)");
         }
 
-        /// <summary>Renders a preview straight to a PNG, with no hook and nothing on screen. Used for testing.</summary>
+        /// <summary>
+        /// Renders a preview straight to a PNG, with no hook and nothing on screen. Used for testing and by bench\bench.ps1.
+        /// --repeat=N opens the same file N times in this process: the first is the cold (first preview) time, the
+        /// rest are warm. Prints shown (window first visible) and settled (loading finished) in milliseconds.
+        /// </summary>
         static int Snapshot(string[] args)
         {
             PreviewForm f = new PreviewForm(null);
             f.SnapshotMode = true;
             float scale = 1f;
+            int repeat = 1;
             for (int i = 3; i < args.Length; i++)
             {
                 if (args[i] == "--dark") f.ForceDark = true;
                 else if (args[i] == "--light") f.ForceDark = false;
                 else if (args[i].StartsWith("--scale=")) scale = float.Parse(args[i].Substring(8), System.Globalization.CultureInfo.InvariantCulture);
+                else if (args[i].StartsWith("--repeat=")) repeat = Math.Max(1, Math.Min(50, int.Parse(args[i].Substring(9))));
             }
-            Stopwatch sw = Stopwatch.StartNew();
-            long firstShown = -1;
-            f.OpenAt(Path.GetFullPath(args[1]), Screen.PrimaryScreen.WorkingArea, scale);
+            string path = Path.GetFullPath(args[1]);
+            Func<long, double> ms = delegate(long ticks) { return ticks * 1000.0 / Stopwatch.Frequency; };
+            long start = 0, shownAt = 0;
+            // The window is shown with SetWindowPos, which Form.Visible does not always notice, so ask Windows.
+            Func<bool> visible = delegate { return Native.IsWindowVisible(f.Handle); };
+            Native.timeBeginPeriod(1);   // 1 ms timer ticks, so "shown" is not rounded up to 15 ms
+            double firstShown = -1, firstSettled = -1;
+            System.Collections.Generic.List<double> warmShown = new System.Collections.Generic.List<double>();
+            System.Collections.Generic.List<double> warmSettled = new System.Collections.Generic.List<double>();
+            int round = 0;
+            Action open = delegate
+            {
+                shownAt = 0; f.SettledAt = 0;
+                start = Stopwatch.GetTimestamp();
+                f.OpenAt(path, Screen.PrimaryScreen.WorkingArea, scale);
+                if (visible() && shownAt == 0) shownAt = Stopwatch.GetTimestamp();
+            };
+            Stopwatch total = Stopwatch.StartNew();
+            open();
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
-            t.Interval = 20;
+            t.Interval = 1;
+            bool timedOut = false;
             t.Tick += delegate
             {
-                if (f.Visible && firstShown < 0) firstShown = sw.ElapsedMilliseconds;
-                if (!(f.Settled && f.Visible) && sw.ElapsedMilliseconds < 12000) return;
+                if (shownAt == 0 && visible()) shownAt = Stopwatch.GetTimestamp();
+                bool done = f.Settled && shownAt != 0 && f.SettledAt != 0;
+                if (!done && ms(Stopwatch.GetTimestamp() - start) < 12000) return;
+                if (!done) timedOut = true;
+                double shown = shownAt == 0 ? -1 : ms(shownAt - start);
+                double settled = f.SettledAt == 0 ? -1 : ms(Math.Max(f.SettledAt, shownAt) - start);
+                if (round == 0) { firstShown = shown; firstSettled = settled; }
+                else { warmShown.Add(shown); warmSettled.Add(settled); }
+                if (++round < repeat) { f.ClosePreview(); open(); return; }
                 t.Stop();
-                long settled = sw.ElapsedMilliseconds;
                 using (Bitmap b = new Bitmap(f.Width, f.Height))
                 {
                     f.DrawToBitmap(b, new Rectangle(0, 0, f.Width, f.Height));
                     b.Save(args[2], ImageFormat.Png);
                 }
-                Console.WriteLine("shown={0}ms settled={1}ms size={2}x{3}", firstShown, settled, f.Width, f.Height);
+                System.Globalization.CultureInfo inv = System.Globalization.CultureInfo.InvariantCulture;
+                string line = string.Format(inv, "shown={0:0}ms settled={1:0}ms size={2}x{3}", firstShown, firstSettled, f.Width, f.Height);
+                if (warmSettled.Count > 0)
+                {
+                    warmShown.Sort(); warmSettled.Sort();
+                    line += string.Format(inv, " warmshown={0:0.0}ms warmsettled={1:0.0}ms", warmShown[warmShown.Count / 2], warmSettled[warmSettled.Count / 2]);
+                }
+                using (Process p = Process.GetCurrentProcess())
+                    line += string.Format(inv, " peakws={0:0.0}MB private={1:0.0}MB",
+                        p.PeakWorkingSet64 / 1048576.0, p.PrivateMemorySize64 / 1048576.0);
+                if (timedOut) line += string.Format(" timedout visible={0} formvisible={1} settled={2}", visible(), f.Visible, f.Settled);
+                Console.WriteLine(line);
                 Application.ExitThread();
             };
             t.Start();

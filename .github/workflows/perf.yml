@@ -1,0 +1,90 @@
+# Times every pull request against the commit it would merge into, on the same machine in the same run,
+# and posts the table as a PR comment (updated on each push). Pushes to main are compared with the
+# previous commit. Possible regressions show as warnings; this check never fails because of them.
+name: performance
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write   # post the results table on the PR
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build this change
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\head" | Out-Null
+          Copy-Item bin\Glance.exe "$env:RUNNER_TEMP\head\Glance.exe"
+
+      - name: Build the base
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $base = $env:BASE_SHA
+          if (-not $base) { $base = (git rev-parse HEAD^1 2>$null) }
+          if (-not $base) { "No base commit; timing this change alone."; exit 0 }
+          git worktree add --detach "$env:RUNNER_TEMP\basesrc" $base
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$env:RUNNER_TEMP\basesrc\build.ps1"
+          if ($LASTEXITCODE -ne 0) { "Base did not build; timing this change alone."; exit 0 }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\base" | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\basesrc\bin\Glance.exe" "$env:RUNNER_TEMP\base\Glance.exe"
+          "Base: $base"
+
+      - name: Benchmark
+        shell: pwsh
+        run: |
+          $a = @('-Exe', "$env:RUNNER_TEMP\head\Glance.exe", '-Fixtures', "$env:RUNNER_TEMP\fixtures",
+                 '-Json', "$env:RUNNER_TEMP\perf.json", '-Markdown', "$env:RUNNER_TEMP\perf.md")
+          if (Test-Path "$env:RUNNER_TEMP\base\Glance.exe") { $a += @('-BaseExe', "$env:RUNNER_TEMP\base\Glance.exe") }
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\bench\bench.ps1 @a
+          Get-Content "$env:RUNNER_TEMP\perf.md" -Raw | Add-Content $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf
+          path: |
+            ${{ runner.temp }}/perf.json
+            ${{ runner.temp }}/perf.md
+          if-no-files-found: ignore
+
+      - name: Post or update the PR comment
+        # Pull requests from forks get a read-only token, so they only get the job summary.
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          $body = Get-Content "$env:RUNNER_TEMP\perf.md" -Raw
+          $payload = Join-Path $env:RUNNER_TEMP 'comment.json'
+          @{ body = $body } | ConvertTo-Json | Set-Content -Encoding utf8 $payload
+          $existing = gh api "repos/$env:GITHUB_REPOSITORY/issues/$env:PR/comments?per_page=100" | ConvertFrom-Json |
+            Where-Object { $_.user.login -eq 'github-actions[bot]' -and $_.body.StartsWith('<!-- glance-perf -->') } |
+            Select-Object -First 1 -ExpandProperty id
+          if ($existing) {
+            gh api -X PATCH "repos/$env:GITHUB_REPOSITORY/issues/comments/$existing" --input $payload | Out-Null
+          } else {
+            gh api -X POST "repos/$env:GITHUB_REPOSITORY/issues/$env:PR/comments" --input $payload | Out-Null
+          }

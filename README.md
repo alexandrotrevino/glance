@@ -93,6 +93,11 @@ At sign-in Glance installs a keyboard hook and a tray icon, and nothing else; th
 and the shell interfaces are loaded on first use. Measured on the build machine: ready in about 0.2 s using
 about 0.1 s of CPU, then about 1 MB of working set while idle.
 
+These numbers are checked on every pull request: the `performance` workflow builds the change and its base,
+times both on the same machine with `bench/bench.ps1`, and posts a table on the PR. Changes beyond the noise
+thresholds are flagged as warnings. Run it locally with `.\bench\bench.ps1` (add `-BaseExe <older Glance.exe>`
+to compare two builds). It asks any running Glance to quit while it measures and starts it again afterwards.
+
 ## When Space is left alone
 
 Space only triggers a preview when the file list itself has keyboard focus. It passes through untouched while
@@ -148,7 +153,8 @@ Both are embedded in the exe, which renders them for the tray, the install windo
 
 ## Diagnostics
 
-- `Glance.exe --snapshot <file> <out.png> [--dark|--light]` renders a preview to a PNG without showing a window.
+- `Glance.exe --snapshot <file> <out.png> [--dark|--light] [--repeat=N]` renders a preview to a PNG without showing
+  a window and prints how long it took. `--repeat` opens it N times in one process to time warm previews too.
 - `Glance.exe --probe <out.txt>` reports what Glance sees in the foreground window: focus state and selected file.
 - `Glance.exe --diag <out.txt>` lists every Explorer window and tab with its selection.
 - `Glance.exe --ztest <file> <out.txt>` checks that the preview comes back on top after being pushed behind every other window.
