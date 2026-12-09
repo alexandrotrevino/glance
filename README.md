@@ -78,14 +78,13 @@ Explorer keeps keyboard focus the whole time, so its own keys still act on the s
 | Ctrl+Alt+C | Copy the text shown in a text preview |
 | Delete | Send to the Recycle Bin (Explorer does this); the preview moves on to the next file |
 | F2 | Rename (Explorer does this); the preview closes so the name box is visible |
-| R / Shift+R | Rotate a JPEG, PNG or BMP picture right / left, without losing quality |
+| Alt+R / Alt+Shift+R | Rotate a JPEG, PNG or BMP picture right / left, without losing quality |
 
 You can also drag the preview itself into a mail, a chat or another folder, just as if you were dragging the file.
 
 Rotating a JPEG only changes its orientation tag, as the Photos app does, so rotating it back restores the
 original file exactly. PNG and BMP pixels are turned and saved losslessly. The new file is written next to the
-original and swapped in only when complete. Read-only and online-only files are left alone, and R typed as part of
-a file name (type-to-find) is still just a letter.
+original and swapped in only when complete. Read-only and online-only files are left alone.
 
 ## Startup cost
 

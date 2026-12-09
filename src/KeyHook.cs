@@ -25,7 +25,7 @@ namespace Glance
         public Action OpenWithRequested;         // Ctrl+Enter
         public Action CopyPathRequested;         // Ctrl+Shift+C
         public Action CopyTextRequested;         // Ctrl+Alt+C
-        public Action<bool> RotateRequested;     // R (true) or Shift+R (false): clockwise?
+        public Action<bool> RotateRequested;     // Alt+R (true) or Alt+Shift+R (false): clockwise?
 
         Native.HookProc proc;
         IntPtr hook;
@@ -144,10 +144,12 @@ namespace Glance
                 if (alt && !shift) { swallowUpVk = vk; Fire(CopyTextRequested); return true; }
                 return false;
             }
-            if (vk == VK_R && RotatableShowing && !ctrl && !alt
-                && unchecked(Environment.TickCount - lastTypeTick) >= TypeAheadMs)   // "r" in the middle of type-ahead stays a letter
+            if (vk == VK_R && RotatableShowing && alt && !ctrl)
             {
                 swallowUpVk = vk;
+                // Explorer saw Alt go down but will never see the R. Without another key in between, releasing Alt
+                // would look like a lone Alt tap and move focus to the menu bar / ribbon key tips.
+                InjectMaskKey();
                 Action<bool> rr = RotateRequested;
                 if (rr != null) rr(!shift);
                 return true;
@@ -186,6 +188,20 @@ namespace Glance
             string fc = Native.ClassName(gti.hwndFocus);
             if (fc != "DirectUIHWND" && fc != "SysListView32") return false;
             return Native.ClassName(Native.GetParent(gti.hwndFocus)) == "SHELLDLL_DefView";
+        }
+
+        /// <summary>A key with no meaning (VK 0xE8 is unassigned), sent so a held Alt does not count as a lone tap.</summary>
+        static void InjectMaskKey()
+        {
+            Native.INPUT[] inp = new Native.INPUT[2];
+            for (int i = 0; i < 2; i++)
+            {
+                inp[i].type = 1;
+                inp[i].u.ki.wVk = 0xE8;
+                inp[i].u.ki.dwFlags = i == 0 ? 0u : 2u;
+                inp[i].u.ki.dwExtraInfo = Magic;
+            }
+            Native.SendInput(2, inp, Marshal.SizeOf(typeof(Native.INPUT)));
         }
 
         /// <summary>Gives Explorer back a space we swallowed but had no use for.</summary>

@@ -43,6 +43,7 @@ namespace Glance
         int pressed;   // which button the mouse went down on
         bool viewCapture;
         Point dragFrom; bool dragArmed;   // a press on the preview body that may turn into dragging the file out
+        Rectangle rcGrab;   // the file's icon and name in the header: a handle for dragging the file out
         string toast; readonly Timer toastTimer = new Timer();
         bool rotating;
 
@@ -381,7 +382,7 @@ namespace Glance
                     {
                         long l = m.LParam.ToInt64();
                         Point p = PointToClient(new Point((short)(l & 0xFFFF), (short)((l >> 16) & 0xFFFF)));
-                        if (p.Y < HeaderH && !rcOpen.Contains(p) && !rcClose.Contains(p)) { m.Result = new IntPtr(Native.HTCAPTION); return; }
+                        if (p.Y < HeaderH && !rcOpen.Contains(p) && !rcClose.Contains(p) && !rcGrab.Contains(p)) { m.Result = new IntPtr(Native.HTCAPTION); return; }
                     }
                     break;
             }
@@ -431,6 +432,7 @@ namespace Glance
             Rectangle content = bleed ? client : new Rectangle(0, hh, client.Width, client.Height - hh - fh);
             view.Paint(g, content);
 
+            rcGrab = Rectangle.Empty;
             if (!bleed)
             {
                 using (SolidBrush chrome = new SolidBrush(T.Chrome))
@@ -454,6 +456,8 @@ namespace Glance
                     x += isz + T.S(10);
                 }
                 int titleRight = (rcOpen.IsEmpty ? rcClose.Left : rcOpen.Left) - T.S(12);
+                int nameW = TextRenderer.MeasureText(view.Meta.Name ?? "", T.Title, Size.Empty, Plain).Width;
+                rcGrab = view.Meta.Exists ? Rectangle.FromLTRB(T.S(6), T.S(4), Math.Min(titleRight, x + nameW) + T.S(6), hh - T.S(4)) : Rectangle.Empty;
                 TextRenderer.DrawText(g, view.Meta.Name ?? "", T.Title, new Rectangle(x, 0, titleRight - x, hh - 1), T.Text,
                     Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
 
