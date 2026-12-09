@@ -91,11 +91,13 @@ function Snap([string]$exe, [string]$file, [int]$repeat) {
         -RedirectStandardOutput $log -PassThru
     if (-not $p.WaitForExit(60000)) { $p.Kill(); return $null }
     if (-not (Test-Path $log)) { return $null }
-    $r = @{}
-    foreach ($m in [regex]::Matches([string](Get-Content $log -Raw), '(\w+)=([\d.]+)(?:ms|MB)')) {
+    $text = [string](Get-Content $log -Raw)
+    $r = @{ text = $text.Trim(); timedout = $text.Contains('timedout') }
+    foreach ($m in [regex]::Matches($text, '(\w+)=(-?[\d.]+)(?:ms|MB)')) {
         $r[$m.Groups[1].Value] = [double]::Parse($m.Groups[2].Value, $inv)
     }
     if (-not $r.ContainsKey('settled')) { return $null }
+    if ($r.timedout) { $r.settled = -1; $r.warmsettled = -1 }
     return $r
 }
 
@@ -134,17 +136,34 @@ for ($i = 0; $i -lt $StartupRuns; $i++) {
     foreach ($b in $order) { $raw[$b].resident += , (Resident $builds[$b]) }
 }
 
+$skipPreviews = @()
+$timeouts = New-Object System.Collections.Generic.List[string]
 Write-Host "Previews ($Runs runs per sample per build, plus a warm-up)..."
 foreach ($name in $samples.Keys) {
     $file = $samples[$name]
     if (-not [IO.Path]::IsPathRooted($file)) { $file = Join-Path $Fixtures $file }
     Write-Host "  $name"
-    foreach ($b in $builds.Keys) { $raw[$b].snaps[$name] = @(); Snap $builds[$b] $file 1 | Out-Null }   # warm the disk and thumbnail caches
+    foreach ($b in $builds.Keys) {
+        $raw[$b].snaps[$name] = @()
+        if ($skipPreviews -contains $b) { continue }
+        $w = Snap $builds[$b] $file 1          # warm the disk and thumbnail caches
+        # Builds from before bench.ps1 existed time previews by polling, and can wait out a 12 s timeout:
+        # their numbers aren't comparable, so only their startup and idle cost is measured.
+        if ($w -and -not $w.ContainsKey('peakws')) {
+            Write-Host "    $b build predates precise preview timing; skipping its previews"
+            $skipPreviews += $b; continue
+        }
+    }
     for ($i = 0; $i -lt $Runs; $i++) {
         $order = @($builds.Keys); if ($i % 2) { [array]::Reverse($order) }
         foreach ($b in $order) {
+            if ($skipPreviews -contains $b) { continue }
             $r = Snap $builds[$b] $file 4
-            if ($r) { $raw[$b].snaps[$name] += , $r }
+            if ($r) {
+                $raw[$b].snaps[$name] += , $r
+                Write-Host "    $b  $($r.text)"
+                if ($r.timedout) { $timeouts.Add("$name ($b)") }
+            } else { Write-Host "    $b  failed"; $timeouts.Add("$name ($b) failed") }
         }
     }
 }
@@ -229,6 +248,14 @@ foreach ($r in $rows) {
     } else {
         [void]$md.AppendLine("| $($r.label) | $(Fmt $r.head $r.unit) |")
     }
+}
+if ($timeouts.Count) {
+    [void]$md.AppendLine('')
+    [void]$md.AppendLine("**Previews that did not finish within 12 s or failed:** $([string]::Join(', ', ($timeouts | Select-Object -Unique)))")
+}
+if ($skipPreviews.Count) {
+    [void]$md.AppendLine('')
+    [void]$md.AppendLine("Preview times for the base are n/a: it predates precise preview timing. They will compare once this benchmark is on main.")
 }
 [void]$md.AppendLine('')
 [void]$md.AppendLine("<sub>Medians of $Runs runs per sample and $StartupRuns startups per build, runs interleaved. Machine: $cpu, $os, $([Environment]::ProcessorCount) logical CPUs. " +

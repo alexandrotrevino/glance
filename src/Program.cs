@@ -161,7 +161,9 @@ namespace Glance
             string path = Path.GetFullPath(args[1]);
             Func<long, double> ms = delegate(long ticks) { return ticks * 1000.0 / Stopwatch.Frequency; };
             long start = 0, shownAt = 0;
-            f.VisibleChanged += delegate { if (f.Visible && shownAt == 0) shownAt = Stopwatch.GetTimestamp(); };
+            // The window is shown with SetWindowPos, which Form.Visible does not always notice, so ask Windows.
+            Func<bool> visible = delegate { return Native.IsWindowVisible(f.Handle); };
+            Native.timeBeginPeriod(1);   // 1 ms timer ticks, so "shown" is not rounded up to 15 ms
             double firstShown = -1, firstSettled = -1;
             System.Collections.Generic.List<double> warmShown = new System.Collections.Generic.List<double>();
             System.Collections.Generic.List<double> warmSettled = new System.Collections.Generic.List<double>();
@@ -171,16 +173,19 @@ namespace Glance
                 shownAt = 0; f.SettledAt = 0;
                 start = Stopwatch.GetTimestamp();
                 f.OpenAt(path, Screen.PrimaryScreen.WorkingArea, scale);
-                if (f.Visible && shownAt == 0) shownAt = Stopwatch.GetTimestamp();
+                if (visible() && shownAt == 0) shownAt = Stopwatch.GetTimestamp();
             };
             Stopwatch total = Stopwatch.StartNew();
             open();
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
-            t.Interval = 10;
+            t.Interval = 1;
+            bool timedOut = false;
             t.Tick += delegate
             {
-                bool done = f.Settled && f.Visible && shownAt != 0 && f.SettledAt != 0;
+                if (shownAt == 0 && visible()) shownAt = Stopwatch.GetTimestamp();
+                bool done = f.Settled && shownAt != 0 && f.SettledAt != 0;
                 if (!done && ms(Stopwatch.GetTimestamp() - start) < 12000) return;
+                if (!done) timedOut = true;
                 double shown = shownAt == 0 ? -1 : ms(shownAt - start);
                 double settled = f.SettledAt == 0 ? -1 : ms(Math.Max(f.SettledAt, shownAt) - start);
                 if (round == 0) { firstShown = shown; firstSettled = settled; }
@@ -202,6 +207,7 @@ namespace Glance
                 using (Process p = Process.GetCurrentProcess())
                     line += string.Format(inv, " peakws={0:0.0}MB private={1:0.0}MB",
                         p.PeakWorkingSet64 / 1048576.0, p.PrivateMemorySize64 / 1048576.0);
+                if (timedOut) line += string.Format(" timedout visible={0} formvisible={1} settled={2}", visible(), f.Visible, f.Settled);
                 Console.WriteLine(line);
                 Application.ExitThread();
             };
