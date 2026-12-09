@@ -1,8 +1,7 @@
-# Removes Glance: stops it, removes the startup entry, deletes the installed copy.
-$dir = Join-Path $env:LOCALAPPDATA 'Programs\Glance'
-$exe = Join-Path $dir 'Glance.exe'
-if (Test-Path $exe) { & $exe --quit; Start-Sleep -Milliseconds 600 }
-Get-Process Glance -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'Glance' -ErrorAction SilentlyContinue
-Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+# Removes Glance. Same as Settings > Apps > Glance > Uninstall.
+$exe = Join-Path $env:LOCALAPPDATA 'Programs\Glance\Glance.exe'
+if (Test-Path $exe) {
+    (Start-Process $exe -ArgumentList '--uninstall', '--quiet' -PassThru).WaitForExit()
+    Start-Sleep -Seconds 3   # the folder is removed a moment after Glance exits
+}
 "Glance has been removed."

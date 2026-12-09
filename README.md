@@ -7,12 +7,22 @@ One exe of about 160 KB, no dependencies beyond what ships with Windows 10/11.
 
 ## Install
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
+Download `Glance.exe` from the latest release and open it. A small window offers **Install**, with
+**Start Glance when I sign in** ticked. Installing is per user and needs no administrator rights:
 
-This copies `Glance.exe` to `%LOCALAPPDATA%\Programs\Glance`, adds a per-user startup entry, and starts it.
-`uninstall.ps1` reverses all three. The tray icon has **Start with Windows** and **Exit**.
+- `Glance.exe` is copied to `%LOCALAPPDATA%\Programs\Glance`
+- a **Glance** shortcut is added to the Start menu
+- Glance is listed in **Settings › Apps**, where **Uninstall** removes everything again
+- if the box is ticked, it starts when you sign in (the tray icon's **Start with Windows** changes this later)
+
+Opening a newer `Glance.exe` the same way offers **Update**: the running copy is closed, replaced and restarted.
+Opening Glance while it is already running shows a note from its tray icon.
+
+**Run without installing** (or holding **Shift** while opening it, or `Glance.exe --portable`) runs that copy
+as it is and writes nothing except, if you choose it in the tray, the startup entry.
+
+From a clone of this repo, `install.ps1` builds if needed and installs, and `uninstall.ps1` removes it.
+For scripts: `Glance.exe --install [--no-startup] [--no-start]` and `Glance.exe --uninstall [--quiet]`.
 
 ## What it shows
 
@@ -104,6 +114,7 @@ Compiling needs `Windows.winmd` from any Windows 10/11 SDK; running does not.
 | `PreviewForm.cs` | The non-activating preview window |
 | `Trust.cs` | Authenticode signature check (embedded and catalog) and Mark of the Web |
 | `Program.cs` | Entry point, tray icon, startup toggle |
+| `Setup.cs` | Per-user install, upgrade and uninstall, and the install window |
 
 ## Diagnostics
 
