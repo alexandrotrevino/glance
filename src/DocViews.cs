@@ -19,22 +19,33 @@ namespace Glance
         public List<string[]> Rows;
 
         public int Y, H;           // layout, filled in by DocView
+        public bool Exact;         // H was measured at the current width rather than estimated
         public int[] RowH;
+        public bool[] RowExact;
+        public int Cols;
 
         public static Block Of(BlockKind k, string text) { Block b = new Block(); b.Kind = k; b.Text = text ?? ""; return b; }
     }
 
     /// <summary>
     /// A document reflowed as readable text: headings, paragraphs, lists, tables and pictures in one centred
-    /// column. Used for Word, PowerPoint and HTML files. Only the blocks on screen are drawn.
+    /// column. Used for Word, PowerPoint and HTML files. Only the blocks on screen are drawn, and only the
+    /// blocks on screen are measured: the rest get a height estimated from their length, which is replaced
+    /// by the measured one as they scroll into view. Measuring wrapped text is the slow part of showing a long
+    /// document (about a third of a millisecond a paragraph), so a 3,000-paragraph file costs no more to open
+    /// than a short one.
     /// </summary>
     sealed class DocView : ScrollView
     {
         readonly List<Block> blocks;
         readonly string status, note;
         Font h1, h2, h3, body, code, small;
+        readonly Dictionary<Font, Metrics> metrics = new Dictionary<Font, Metrics>();
         int laidOutWidth = -1, colX, colW;
         float scale;
+
+        /// <summary>What an estimate needs to know about a font: its line height, average and widest character.</summary>
+        sealed class Metrics { public int Line, Em; public float Avg; }
 
         DocView(FileMeta meta, List<Block> blocks, string status, string note) : base(meta)
         {
@@ -42,8 +53,8 @@ namespace Glance
         }
 
         /// <summary>
-        /// Builds the view and lays it out on the loader thread, at the width the window will have, so a long
-        /// document costs the UI thread nothing: measuring thousands of paragraphs takes a noticeable moment.
+        /// Builds the view and lays out its first screen on the loader thread, at the width the window will have,
+        /// so the window opens with exact positions for what it shows and the UI thread has nothing left to measure.
         /// </summary>
         public static DocView Make(LoadRequest r, FileMeta meta, List<Block> blocks, string status, string note)
         {
@@ -51,6 +62,7 @@ namespace Glance
             v.scale = r.Scale;
             v.CreateFonts();
             v.Layout(Math.Min(r.MaxContent.Width, v.S(840)));
+            v.MeasureOnScreen(r.MaxContent.Height);
             return v;
         }
 
@@ -80,6 +92,18 @@ namespace Glance
             body = new Font(ui, 14.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
             code = new Font(MonoFamily(), 13f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
             small = new Font(ui, 12.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
+            metrics.Clear();
+            const string sample = "The quick brown fox jumps over the lazy dog, then 24 more (each one tired).";
+            foreach (Font f in new[] { h1, h2, h3, body, code, small })
+            {
+                Metrics m = new Metrics();
+                m.Line = TextRenderer.MeasureText("Ag", f, new Size(int.MaxValue, int.MaxValue), Wrap).Height;
+                m.Avg = Math.Max(1f, TextRenderer.MeasureText(sample, f, Size.Empty, Plain | TextFormatFlags.SingleLine).Width / (float)sample.Length);
+                // No character is wider than the em, short of ligature-heavy scripts; CJK and emoji are one em
+                // (emoji are two UTF-16 units, so they count double here). Used only to prove a line fits.
+                m.Em = (int)Math.Ceiling(f.Size * 1.05f);
+                metrics[f] = m;
+            }
         }
 
         static string MonoFamily()
@@ -126,70 +150,168 @@ namespace Glance
             }
         }
 
+        // ------------------------------------------------------------------ layout
+
+        /// <summary>The height of wrapped text: one line when it plainly fits, else measured, or estimated from its length.</summary>
+        int TextHeight(string text, Font f, int width, bool exact)
+        {
+            Metrics fm = metrics[f];
+            if (text.Length == 0) return fm.Line;
+            if ((long)text.Length * fm.Em <= width && text.IndexOf('\n') < 0 && text.IndexOf('\t') < 0 && text.IndexOf('\r') < 0) return fm.Line;
+            if (exact) return TextRenderer.MeasureText(text, f, new Size(width, int.MaxValue), Wrap).Height;
+            // Word wrapping leaves a ragged edge of about half a word a line, hence the narrower usable width.
+            float usable = Math.Max(fm.Avg, width - fm.Avg * 4);
+            int lines = 0, run = 0;
+            for (int i = 0; i <= text.Length; i++)
+            {
+                char c = i < text.Length ? text[i] : '\n';
+                if (c == '\n') { lines += Math.Max(1, (int)Math.Ceiling(run * fm.Avg / usable)); run = 0; }
+                else if (c == '\t') run += 4;
+                else if (c != '\r') run++;
+            }
+            return lines * fm.Line;
+        }
+
+        int BlockHeight(Block b, bool exact)
+        {
+            int inner = colW - Indent(b);
+            switch (b.Kind)
+            {
+                case BlockKind.Rule: return S(1);
+                case BlockKind.Image:
+                    if (b.Image == null) return 0;
+                    // natural size at this DPI, but never wider than the column or taller than about half a screen
+                    double k = Math.Min(scale, Math.Min((double)colW / b.Image.Width, (double)S(520) / b.Image.Height));
+                    return Math.Max(1, (int)(b.Image.Height * k));
+                case BlockKind.Code: return TextHeight(b.Text, code, inner - S(14), exact) + S(20);
+                default: return TextHeight(b.Text, FontOf(b), inner, exact);
+            }
+        }
+
+        int RowHeight(Block b, int i, bool exact)
+        {
+            int n = b.Cols, cw = colW / n, cellPad = S(8), maxH = body.Height * 6;
+            int rh = body.Height;
+            string[] row = b.Rows[i];
+            for (int c = 0; c < row.Length && c < n && rh < maxH; c++)
+                if (row[c].Length > 0) rh = Math.Max(rh, TextHeight(row[c], body, cw - cellPad * 2, exact));
+            return Math.Min(rh, maxH) + cellPad;
+        }
+
+        /// <summary>At a new width every height is estimated again, keeping the block at the top of the view in place.</summary>
         void Layout(int width)
         {
             if (width == laidOutWidth) return;
+            int anchor = blocks.Count > 0 && ScrollY > 0 ? FirstAt(ScrollY) : -1;
+            int offset = anchor >= 0 ? ScrollY - blocks[anchor].Y : 0;
             laidOutWidth = width;
             int pad = S(28);
             colW = Math.Max(S(200), Math.Min(width - pad * 2, S(760)));
             colX = Math.Max(pad, (width - colW) / 2);
-            int y = S(10);
             foreach (Block b in blocks)
             {
+                if (b.Kind == BlockKind.Table)
+                {
+                    int n = 0;
+                    foreach (string[] r in b.Rows) n = Math.Max(n, r.Length);
+                    b.Cols = Math.Max(1, Math.Min(n, 12));
+                    b.RowH = new int[b.Rows.Count];
+                    b.RowExact = new bool[b.Rows.Count];
+                    int h = 0;
+                    for (int i = 0; i < b.Rows.Count; i++) h += b.RowH[i] = RowHeight(b, i, false);
+                    b.H = h;
+                    b.Exact = b.Rows.Count == 0;
+                }
+                else
+                {
+                    b.H = BlockHeight(b, false);
+                    b.Exact = b.Kind == BlockKind.Rule || b.Kind == BlockKind.Image;
+                }
+            }
+            Reflow(0);
+            if (anchor >= 0) ScrollY = blocks[anchor].Y + Math.Min(offset, blocks[anchor].H);
+        }
+
+        /// <summary>Positions blocks from the given one on, after a height changed.</summary>
+        void Reflow(int from)
+        {
+            int y = from == 0 ? S(10) : blocks[from - 1].Y + blocks[from - 1].H;
+            for (int i = from; i < blocks.Count; i++)
+            {
+                Block b = blocks[i];
                 y += SpaceBefore(b);
                 b.Y = y;
-                int inner = colW - Indent(b);
-                switch (b.Kind)
-                {
-                    case BlockKind.Rule: b.H = S(1); break;
-                    case BlockKind.Image:
-                        if (b.Image == null) { b.H = 0; break; }
-                        // natural size at this DPI, but never wider than the column or taller than about half a screen
-                        double k = Math.Min(scale, Math.Min((double)colW / b.Image.Width, (double)S(520) / b.Image.Height));
-                        b.H = Math.Max(1, (int)(b.Image.Height * k));
-                        break;
-                    case BlockKind.Table: b.H = LayoutTable(b); break;
-                    case BlockKind.Code:
-                        b.H = TextRenderer.MeasureText(b.Text.Length == 0 ? " " : b.Text, code, new Size(inner - S(14), int.MaxValue), Wrap).Height + S(20);
-                        break;
-                    default:
-                        b.H = TextRenderer.MeasureText(b.Text.Length == 0 ? " " : b.Text, FontOf(b), new Size(inner, int.MaxValue), Wrap).Height;
-                        break;
-                }
                 y += b.H;
             }
             ContentH = y + S(36);
         }
 
-        int Columns(Block b)
+        /// <summary>The first block that reaches down to y or below. Blocks are in order, so this is a binary search.</summary>
+        int FirstAt(int y)
         {
-            int n = 0;
-            foreach (string[] r in b.Rows) n = Math.Max(n, r.Length);
-            return Math.Max(1, Math.Min(n, 12));
+            int lo = 0, hi = blocks.Count;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) / 2;
+                if (blocks[mid].Y + blocks[mid].H < y) lo = mid + 1; else hi = mid;
+            }
+            return lo;
         }
 
-        int LayoutTable(Block b)
+        /// <summary>
+        /// Measures the blocks (and table rows) within a margin of the view whose heights are still estimates.
+        /// When something above the top of the view changes height, the view moves with it, so what is on
+        /// screen stays where it was; things below simply shift down or up.
+        /// </summary>
+        void MeasureOnScreen(int viewH)
         {
-            int n = Columns(b), cw = colW / n, cellPad = S(8), maxH = body.Height * 6;
-            b.RowH = new int[b.Rows.Count];
-            int h = 0;
-            for (int i = 0; i < b.Rows.Count; i++)
+            int margin = S(40);
+            for (int pass = 0; pass < 4; pass++)
             {
-                int rh = body.Height;
-                string[] row = b.Rows[i];
-                for (int c = 0; c < row.Length && c < n; c++)
-                    if (row[c].Length > 0)
-                        rh = Math.Max(rh, TextRenderer.MeasureText(row[c], body, new Size(cw - cellPad * 2, int.MaxValue), Wrap).Height);
-                b.RowH[i] = Math.Min(rh, maxH) + cellPad;
-                h += b.RowH[i];
+                bool changed = false;
+                for (int i = FirstAt(ScrollY - margin); i < blocks.Count && blocks[i].Y <= ScrollY + viewH + margin; i++)
+                {
+                    Block b = blocks[i];
+                    if (b.Exact) continue;
+                    int old = b.H;
+                    if (b.Kind == BlockKind.Table) MeasureRows(b, viewH, margin);
+                    else
+                    {
+                        b.H = BlockHeight(b, true);
+                        b.Exact = true;
+                        if (b.Y < ScrollY) ScrollY += b.H - old;
+                    }
+                    if (b.H != old) { changed = true; Reflow(i + 1); }
+                }
+                if (!changed) break;
             }
-            return h;
+        }
+
+        void MeasureRows(Block b, int viewH, int margin)
+        {
+            int y = b.Y;
+            bool all = true;
+            for (int i = 0; i < b.RowH.Length; i++)
+            {
+                if (!b.RowExact[i] && y + b.RowH[i] >= ScrollY - margin && y <= ScrollY + viewH + margin)
+                {
+                    int old = b.RowH[i];
+                    b.RowH[i] = RowHeight(b, i, true);
+                    b.RowExact[i] = true;
+                    if (y < ScrollY) ScrollY += b.RowH[i] - old;
+                }
+                all &= b.RowExact[i];
+                y += b.RowH[i];
+            }
+            b.H = y - b.Y;
+            b.Exact = all;
         }
 
         public override Size Preferred(Size max)
         {
             int w = Math.Min(max.Width, S(840));
             Layout(w);
+            MeasureOnScreen(max.Height);
             return new Size(w, Math.Min(max.Height, Math.Max(S(320), ContentH)));
         }
 
@@ -198,11 +320,13 @@ namespace Glance
             Layout(r.Width);
             Viewport = r;
             Clamp();
+            MeasureOnScreen(r.Height);
+            Clamp();
             g.SetClip(r);
             int top = ScrollY - S(40), bottom = ScrollY + r.Height + S(40);
-            foreach (Block b in blocks)
+            for (int i = FirstAt(top); i < blocks.Count; i++)
             {
-                if (b.Y + b.H < top) continue;
+                Block b = blocks[i];
                 if (b.Y > bottom) break;
                 int x = r.Left + colX + Indent(b), y = r.Top + b.Y - ScrollY, w = colW - Indent(b);
                 PaintBlock(g, b, new Rectangle(x, y, w, b.H), r);
@@ -226,7 +350,7 @@ namespace Glance
                     g.InterpolationMode = InterpolationMode.Default;
                     return;
                 case BlockKind.Table:
-                    PaintTable(g, b, br);
+                    PaintTable(g, b, br, view);
                     return;
                 case BlockKind.Bullet:
                     if (!string.IsNullOrEmpty(b.Marker))
@@ -249,15 +373,16 @@ namespace Glance
             TextRenderer.DrawText(g, b.Text, FontOf(b), br, c, Wrap | TextFormatFlags.PreserveGraphicsClipping);
         }
 
-        void PaintTable(Graphics g, Block b, Rectangle br)
+        void PaintTable(Graphics g, Block b, Rectangle br, Rectangle view)
         {
-            int n = Columns(b), cw = br.Width / n, pad = S(8), y = br.Top;
+            int n = b.Cols, cw = br.Width / n, pad = S(8), y = br.Top;
             using (Pen line = new Pen(T.Line))
             using (SolidBrush head = new SolidBrush(T.Chrome))
             {
                 for (int i = 0; i < b.Rows.Count; i++)
                 {
                     int rh = b.RowH[i];
+                    if (y + rh < view.Top || y > view.Bottom) { y += rh; continue; }   // a long table: draw only the rows in view
                     if (i == 0) g.FillRectangle(head, br.Left, y, cw * n, rh);
                     string[] row = b.Rows[i];
                     for (int c = 0; c < n; c++)
