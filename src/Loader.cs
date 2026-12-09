@@ -1,0 +1,381 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+using System.Threading;
+
+namespace Glance
+{
+    sealed class LoadRequest
+    {
+        public int Gen;
+        public string Path;
+        public Size MaxContent;
+        public float Scale;
+        public PreviewForm Host;
+        public volatile bool Cancelled;
+    }
+
+    /// <summary>
+    /// Everything that touches the disk or the shell runs here, on a throwaway background thread.
+    /// The window never waits on it: results are posted back and ignored if the user has moved on.
+    /// </summary>
+    static class Loader
+    {
+        enum Kind { None, Text, Pdf, Generic }
+
+        const int FolderBudgetMs = 4000;
+
+        static readonly HashSet<string> TextExts = Set(
+            "txt md markdown log ini cfg conf config json jsonc json5 xml yaml yml toml csv tsv html htm xhtml css scss sass less " +
+            "js mjs cjs ts tsx jsx py pyw rb php java c h cpp hpp cc cxx hh cs go rs swift kt kts sh bash zsh fish ps1 psm1 psd1 " +
+            "bat cmd sql r lua pl pm vb vbs fs fsx dart gradle properties gitignore gitattributes gitmodules editorconfig env tex bib rst " +
+            "srt vtt svg xaml csproj vbproj fsproj sln props targets resx reg inf nfo diff patch lock cmake mk vue svelte astro " +
+            "tf hcl proto graphql gql asm s m mm ipynb plist manifest nuspec http rc def el clj scala hs ml erl ex exs jl nim zig");
+
+        static readonly HashSet<string> NoPreviewExts = Set(
+            "exe dll sys msi msix appx cab zip 7z rar gz tgz bz2 xz tar iso img vhd vhdx bin dat db sqlite sqlite3 mdb accdb " +
+            "lnk url pyc pyd class jar war nupkg vsix apk ipa dmg pkg deb rpm lib obj o a pdb ilk so dylib ttf otf woff woff2 " +
+            "pst ost dmp tmp bak torrent");
+
+        static readonly HashSet<string> MediaExts = Set(
+            "jpg jpeg jpe jfif png bmp dib gif tif tiff ico webp heic heif avif jxl jxr wdp dds tga psd " +
+            "cr2 cr3 nef arw dng orf rw2 raf pef srw " +
+            "mp4 m4v mov avi mkv webm wmv mpg mpeg 3gp mts m2ts ts flv " +
+            "mp3 wav flac m4a aac ogg oga opus wma aiff aif mid midi");
+
+        static readonly HashSet<string> ArchiveExts = Set("zip jar nupkg vsix epub apk");
+
+        static HashSet<string> Set(string s)
+        {
+            return new HashSet<string>(s.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
+        }
+
+        public static void Start(LoadRequest r)
+        {
+            Thread t = new Thread(delegate() { Run(r); });
+            t.SetApartmentState(ApartmentState.STA);
+            t.IsBackground = true;
+            t.Name = "Glance.Loader";
+            t.Start();
+        }
+
+        static void Run(LoadRequest r)
+        {
+            FileMeta m;
+            try { m = BuildMeta(r.Path); }
+            catch
+            {
+                m = new FileMeta();
+                m.Path = r.Path; m.Name = System.IO.Path.GetFileName(r.Path); m.Exists = false;
+            }
+            string ext = System.IO.Path.GetExtension(m.Path).TrimStart('.');
+            Kind kind = Decide(m, ext);
+            bool expects = kind != Kind.None;
+            r.Host.Post(r, delegate { r.Host.OnMeta(m, expects); });
+
+            if (expects)
+            {
+                View v = null;
+                try { v = Build(r, m, kind, ext); } catch { }
+                r.Host.PostContent(r, v, m);
+            }
+            try { Extras(r, m, ext); } catch { }
+            r.Host.Post(r, r.Host.OnDone);
+        }
+
+        static Kind Decide(FileMeta m, string ext)
+        {
+            // Online-only cloud files are never read: that would silently download them.
+            if (!m.Exists || m.IsDir || m.OnlineOnly || m.Size <= 0) return Kind.None;
+            if (ext.Equals("pdf", StringComparison.OrdinalIgnoreCase)) return Kind.Pdf;
+            if (TextExts.Contains(ext)) return Kind.Text;
+            if (NoPreviewExts.Contains(ext)) return Kind.None;
+            return Kind.Generic;
+        }
+
+        static View Build(LoadRequest r, FileMeta m, Kind kind, string ext)
+        {
+            View v = null;
+            if (kind == Kind.Pdf)
+            {
+                try { v = PdfLoader.Open(r, m); } catch { }
+                return v ?? Thumbnail(r, m);
+            }
+            if (kind == Kind.Text) return TextLoader.Load(m) ?? Thumbnail(r, m);
+            v = Thumbnail(r, m);
+            if (v == null && !MediaExts.Contains(ext)) v = TextLoader.Load(m);   // unknown extension: sniff it
+            return v;
+        }
+
+        /// <summary>
+        /// The shell decodes straight to the size we need (and caches it), so a 50-megapixel photo or a
+        /// multi-gigabyte video costs about the same as a small one.
+        /// </summary>
+        static View Thumbnail(LoadRequest r, FileMeta m)
+        {
+            if (r.Cancelled) return null;
+            Bitmap b = Native.ShellImage(m.Path, r.MaxContent.Width, r.MaxContent.Height, Native.SIIGBF_THUMBNAILONLY);
+            return b == null ? null : new ImageView(m, b);
+        }
+
+        static FileMeta BuildMeta(string path)
+        {
+            FileMeta m = new FileMeta();
+            m.Path = path;
+            m.Name = System.IO.Path.GetFileName(path);
+            FileAttributes attr;
+            try { attr = File.GetAttributes(path); }
+            catch { m.Exists = false; if (string.IsNullOrEmpty(m.Name)) m.Name = path; return m; }
+
+            m.Exists = true;
+            m.IsDir = (attr & FileAttributes.Directory) != 0;
+            if (m.IsDir)
+            {
+                DirectoryInfo di = new DirectoryInfo(path);
+                m.Modified = di.LastWriteTime; m.Created = di.CreationTime;
+                if (di.Parent == null)
+                {
+                    m.IsDrive = true;
+                    m.Name = path.TrimEnd('\\');
+                    try
+                    {
+                        DriveInfo d = new DriveInfo(di.Root.FullName);
+                        if (d.IsReady)
+                        {
+                            m.DriveTotal = d.TotalSize; m.DriveFree = d.AvailableFreeSpace; m.DriveFormat = d.DriveFormat;
+                            m.Name = (string.IsNullOrEmpty(d.VolumeLabel) ? "Local Disk" : d.VolumeLabel) + " (" + m.Name + ")";
+                        }
+                    }
+                    catch { }
+                }
+            }
+            else
+            {
+                FileInfo fi = new FileInfo(path);
+                m.Size = fi.Length; m.Modified = fi.LastWriteTime; m.Created = fi.CreationTime;
+                const int RecallOnOpen = 0x40000, RecallOnDataAccess = 0x400000;
+                m.OnlineOnly = ((int)attr & ((int)FileAttributes.Offline | RecallOnOpen | RecallOnDataAccess)) != 0;
+            }
+
+            Native.SHFILEINFO sfi = new Native.SHFILEINFO();
+            const uint SHGFI_TYPENAME = 0x400, SHGFI_USEFILEATTRIBUTES = 0x10;
+            Native.SHGetFileInfo(path, (uint)attr, ref sfi, System.Runtime.InteropServices.Marshal.SizeOf(typeof(Native.SHFILEINFO)),
+                SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES);
+            m.TypeName = m.IsDrive ? "Drive" : sfi.szTypeName;
+
+            string ext = System.IO.Path.GetExtension(path);
+            if (!m.IsDir && ext.Length > 1)
+            {
+                StringBuilder sb = new StringBuilder(260);
+                uint cch = 260;
+                const int ASSOCF_INIT_IGNOREUNKNOWN = 0x400, ASSOCSTR_FRIENDLYAPPNAME = 4;
+                if (Native.AssocQueryString(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME, ext, null, sb, ref cch) == 0 && sb.Length > 0)
+                    m.OpenWith = sb.ToString();
+            }
+
+            try { m.Icon = Native.ShellImage(path, 256, 256, Native.SIIGBF_ICONONLY); } catch { }
+            return m;
+        }
+
+        // ---- facts that can take a while: posted when they are ready ----
+
+        static void Extras(LoadRequest r, FileMeta m, string ext)
+        {
+            if (!m.Exists || m.IsDrive || r.Cancelled) return;
+            if (m.IsDir) { FolderStats(r, m); return; }
+            if (m.OnlineOnly) return;
+            if (MediaExts.Contains(ext)) MediaProps(r, m);
+            else if (ArchiveExts.Contains(ext)) ArchiveStats(r, m);
+        }
+
+        static void MediaProps(LoadRequest r, FileMeta m)
+        {
+            object shell = null, folder = null, item = null;
+            try
+            {
+                shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                folder = Com.Call(shell, "NameSpace", System.IO.Path.GetDirectoryName(m.Path));
+                if (folder == null) return;
+                item = Com.Call(folder, "ParseName", System.IO.Path.GetFileName(m.Path));
+                if (item == null) return;
+
+                object w = Prop(item, "System.Image.HorizontalSize") ?? Prop(item, "System.Video.FrameWidth");
+                object h = Prop(item, "System.Image.VerticalSize") ?? Prop(item, "System.Video.FrameHeight");
+                object d = Prop(item, "System.Media.Duration");
+                string dims = w != null && h != null ? Convert.ToInt64(w).ToString("N0") + " × " + Convert.ToInt64(h).ToString("N0") : null;
+                string dur = d != null ? FileMeta.Span(TimeSpan.FromTicks(Convert.ToInt64(d))) : null;
+                if (dims == null && dur == null) return;
+                r.Host.Post(r, delegate { m.Dimensions = dims; m.Duration = dur; r.Host.OnMetaChanged(m); });
+            }
+            finally { Com.Release(item); Com.Release(folder); Com.Release(shell); }
+        }
+
+        static object Prop(object item, string name)
+        {
+            try { return Com.Call(item, "ExtendedProperty", name); }
+            catch { return null; }
+        }
+
+        static void ArchiveStats(LoadRequest r, FileMeta m)
+        {
+            int count = 0; long total = 0;
+            using (FileStream fs = new FileStream(m.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read))
+            {
+                foreach (ZipArchiveEntry e in zip.Entries)
+                {
+                    if (e.FullName.EndsWith("/")) continue;
+                    count++; total += e.Length;
+                }
+            }
+            string text = Plural(count, "file") + "  (" + FileMeta.Bytes(total) + " uncompressed)";
+            r.Host.Post(r, delegate { m.Contains = text; r.Host.OnMetaChanged(m); });
+        }
+
+        static void FolderStats(LoadRequest r, FileMeta m)
+        {
+            long files = 0, dirs = 0, bytes = 0; int direct = 0, tick = 0;
+            bool partial = false, top = true;
+            Stopwatch sw = Stopwatch.StartNew();
+            long lastPost = 0;
+            Stack<string> stack = new Stack<string>();
+            stack.Push(m.Path);
+            while (stack.Count > 0 && !partial)
+            {
+                string dir = stack.Pop();
+                try
+                {
+                    foreach (FileSystemInfo e in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+                    {
+                        if (top) direct++;
+                        if ((e.Attributes & FileAttributes.Directory) != 0)
+                        {
+                            dirs++;
+                            if ((e.Attributes & FileAttributes.ReparsePoint) == 0) stack.Push(e.FullName);
+                        }
+                        else { files++; bytes += ((FileInfo)e).Length; }
+
+                        if ((++tick & 255) == 0)
+                        {
+                            if (r.Cancelled) return;
+                            if (sw.ElapsedMilliseconds > FolderBudgetMs) { partial = true; break; }
+                        }
+                    }
+                }
+                catch { }
+                if (r.Cancelled) return;
+                if (top)
+                {
+                    top = false;
+                    string contains = direct == 0 ? "Empty" : Plural(direct, "item");
+                    r.Host.Post(r, delegate { m.Contains = contains; r.Host.OnMetaChanged(m); });
+                }
+                else if (sw.ElapsedMilliseconds - lastPost > 200)
+                {
+                    lastPost = sw.ElapsedMilliseconds;
+                    string progress = FileMeta.Bytes(bytes) + "…";
+                    r.Host.Post(r, delegate { m.FolderSize = progress; r.Host.OnMetaChanged(m); });
+                }
+            }
+            string size = partial
+                ? "More than " + FileMeta.Bytes(bytes) + "  ·  " + files.ToString("N0") + "+ files"
+                : FileMeta.Bytes(bytes) + "  ·  " + Plural(files, "file") + (dirs > 0 ? ", " + Plural(dirs, "folder") : "");
+            r.Host.Post(r, delegate { m.FolderSize = size; r.Host.OnMetaChanged(m); });
+        }
+
+        static string Plural(long n, string noun)
+        {
+            return n.ToString("N0") + " " + noun + (n == 1 ? "" : "s");
+        }
+    }
+
+    /// <summary>Reads only the head of a text file, so a 10 GB log opens as fast as a 10 KB one.</summary>
+    static class TextLoader
+    {
+        const int MaxBytes = 512 * 1024, MaxLines = 20000, MaxLineChars = 2000;
+
+        public static TextView Load(FileMeta m)
+        {
+            byte[] buf;
+            int n;
+            long total;
+            using (FileStream fs = new FileStream(m.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.SequentialScan))
+            {
+                total = fs.Length;
+                buf = new byte[(int)Math.Min(total, MaxBytes)];
+                n = 0;
+                while (n < buf.Length)
+                {
+                    int got = fs.Read(buf, n, buf.Length - n);
+                    if (got <= 0) break;
+                    n += got;
+                }
+            }
+            if (n == 0) return null;
+            bool truncated = total > n;
+
+            string enc; string text;
+            int off = 0;
+            if (n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) { off = 3; enc = "UTF-8"; text = null; }
+            else if (n >= 2 && buf[0] == 0xFF && buf[1] == 0xFE) { enc = "UTF-16 LE"; text = Encoding.Unicode.GetString(buf, 2, (n - 2) & ~1); }
+            else if (n >= 2 && buf[0] == 0xFE && buf[1] == 0xFF) { enc = "UTF-16 BE"; text = Encoding.BigEndianUnicode.GetString(buf, 2, (n - 2) & ~1); }
+            else
+            {
+                if (LooksBinary(buf, n)) return null;
+                enc = "UTF-8"; text = null;
+            }
+
+            if (text == null)
+            {
+                int end = n;
+                if (truncated)   // do not cut a line (or a multi-byte character) in half
+                {
+                    int nl = Array.LastIndexOf(buf, (byte)'\n', n - 1);
+                    if (nl > off) end = nl;
+                }
+                try { text = new UTF8Encoding(false, true).GetString(buf, off, end - off); }
+                catch (DecoderFallbackException) { text = Encoding.Default.GetString(buf, off, end - off); enc = "ANSI"; }
+            }
+
+            List<string> lines = new List<string>();
+            int maxLen = 0, start = 0;
+            bool lineCapped = false;
+            while (start <= text.Length)
+            {
+                int nl = text.IndexOf('\n', start);
+                int stop = nl < 0 ? text.Length : nl;
+                int len = stop - start;
+                if (len > 0 && text[stop - 1] == '\r') len--;
+                string line = len > MaxLineChars ? text.Substring(start, MaxLineChars) + " …" : text.Substring(start, len);
+                if (line.IndexOf('\t') >= 0) line = line.Replace("\t", "    ");
+                lines.Add(line);
+                if (line.Length > maxLen) maxLen = line.Length;
+                if (nl < 0) break;
+                start = nl + 1;
+                if (lines.Count >= MaxLines) { lineCapped = start < text.Length; break; }
+            }
+            if (lines.Count > 1 && lines[lines.Count - 1].Length == 0) lines.RemoveAt(lines.Count - 1);
+
+            string note = truncated || lineCapped
+                ? "Showing the first " + (lineCapped ? lines.Count.ToString("N0") + " lines" : FileMeta.Bytes(n)) + " of " + FileMeta.Bytes(total)
+                : lines.Count.ToString("N0") + (lines.Count == 1 ? " line" : " lines");
+            return new TextView(m, lines.ToArray(), maxLen, enc, note);
+        }
+
+        static bool LooksBinary(byte[] b, int n)
+        {
+            int check = Math.Min(n, 8192), odd = 0;
+            for (int i = 0; i < check; i++)
+            {
+                byte c = b[i];
+                if (c == 0) return true;
+                if (c < 0x20 && c != 9 && c != 10 && c != 13 && c != 12 && c != 0x1B) odd++;
+            }
+            return odd * 50 > check;
+        }
+    }
+}

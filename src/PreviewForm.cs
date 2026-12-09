@@ -1,0 +1,463 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+
+namespace Glance
+{
+    /// <summary>
+    /// The preview window. It never takes keyboard focus, so Explorer keeps it: arrow keys still move
+    /// the selection and the preview simply follows.
+    /// </summary>
+    sealed class PreviewForm : Form
+    {
+        const int ShowDelayMs = 150;    // wait this long for a result before showing a placeholder
+        const int GraceMs = 200;        // wait this long for rich content before showing the info card
+        const int StallMs = 8000;       // stop saying "Loading" after this long
+        const int PollMs = 300;
+
+        public Theme T;
+        public bool SnapshotMode;
+        public bool? ForceDark;
+        public bool Settled;
+        public Action PreviewClosed;
+
+        readonly KeyHook hook;
+        readonly Timer showTimer = new Timer(), graceTimer = new Timer(), stallTimer = new Timer();
+        readonly Timer pollTimer = new Timer(), nudgeTimer = new Timer(), fadeTimer = new Timer();
+
+        View view;
+        FileMeta pendingMeta;
+        LoadRequest req;
+        string currentPath;
+        Rectangle workArea;
+        float scale = 1f;
+        int gen;
+        bool active;
+        Rectangle rcOpen, rcClose;
+        int hot;   // 0 none, 1 open, 2 close
+        bool viewCapture;
+
+        public PreviewForm(KeyHook hook)
+        {
+            this.hook = hook;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            MaximizeBox = false; MinimizeBox = false;
+            AutoScaleMode = AutoScaleMode.None;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+
+            showTimer.Interval = ShowDelayMs; showTimer.Tick += delegate { showTimer.Stop(); ShowPlaceholder(); };
+            graceTimer.Interval = GraceMs; graceTimer.Tick += delegate { graceTimer.Stop(); ShowInfo(pendingMeta, true); };
+            stallTimer.Interval = StallMs; stallTimer.Tick += delegate { stallTimer.Stop(); StopLoadingHint(); };
+            pollTimer.Interval = PollMs; pollTimer.Tick += delegate { Follow(); };
+            nudgeTimer.Interval = 45; nudgeTimer.Tick += delegate { nudgeTimer.Stop(); Follow(); };
+            fadeTimer.Interval = 15; fadeTimer.Tick += delegate { Fade(); };
+
+            IntPtr h = Handle;   // create the handle now so background threads can post to us
+            int round = 2;
+            Native.DwmSetWindowAttribute(h, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, ref round, 4);
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= Native.WS_EX_TOPMOST | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE;
+                cp.ClassStyle |= Native.CS_DROPSHADOW;
+                return cp;
+            }
+        }
+
+        // ---------------------------------------------------------------- session
+
+        public void Open(string path, IntPtr explorer)
+        {
+            IntPtr mon = Native.MonitorFromWindow(explorer, 2);
+            Native.MONITORINFO mi = new Native.MONITORINFO();
+            mi.cbSize = System.Runtime.InteropServices.Marshal.SizeOf(typeof(Native.MONITORINFO));
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            if (Native.GetMonitorInfo(mon, ref mi))
+                wa = Rectangle.FromLTRB(mi.rcWork.Left, mi.rcWork.Top, mi.rcWork.Right, mi.rcWork.Bottom);
+            uint dx, dy;
+            float s = Native.GetDpiForMonitor(mon, 0, out dx, out dy) == 0 ? dx / 96f : 1f;
+            OpenAt(path, wa, s);
+        }
+
+        public void OpenAt(string path, Rectangle area, float dpiScale)
+        {
+            bool dark = ForceDark ?? Theme.SystemDark();
+            if (T == null || T.Dark != dark || T.Scale != dpiScale)
+            {
+                if (T != null) T.Dispose();
+                T = new Theme(dark, dpiScale);
+                int border = ColorTranslator.ToWin32(T.Line);
+                Native.DwmSetWindowAttribute(Handle, 34 /*DWMWA_BORDER_COLOR*/, ref border, 4);
+            }
+            workArea = area; scale = dpiScale;
+            active = true;
+            if (hook != null) { hook.PreviewHwnd = Handle; hook.PreviewVisible = true; }
+            if (!SnapshotMode) pollTimer.Start();
+            LoadPath(path);
+        }
+
+        public void ClosePreview()
+        {
+            if (!active) return;
+            active = false;
+            gen++;
+            if (req != null) req.Cancelled = true;
+            showTimer.Stop(); graceTimer.Stop(); stallTimer.Stop(); pollTimer.Stop(); nudgeTimer.Stop(); fadeTimer.Stop();
+            if (hook != null) hook.PreviewVisible = false;
+            Hide();
+            SetView(null);
+            DisposeMeta(ref pendingMeta, null);
+            currentPath = null;
+            if (PreviewClosed != null) PreviewClosed();
+        }
+
+        /// <summary>Called (via the hook) when a key that could move Explorer's selection was pressed.</summary>
+        public void Nudge()
+        {
+            if (!active) return;
+            nudgeTimer.Stop(); nudgeTimer.Start();
+        }
+
+        /// <summary>Keep the preview on whatever Explorer has selected; close when Explorer is left.</summary>
+        void Follow()
+        {
+            if (!active) return;
+            IntPtr fg = Native.GetForegroundWindow();
+            if (fg == Handle || fg == IntPtr.Zero) return;
+            if (!KeyHook.IsExplorerWindow(fg)) { ClosePreview(); return; }
+            string p = ExplorerSelection.GetSelectedPath(fg);
+            if (p != null && !string.Equals(p, currentPath, StringComparison.OrdinalIgnoreCase)) LoadPath(p);
+        }
+
+        void LoadPath(string path)
+        {
+            currentPath = path;
+            gen++;
+            if (req != null) req.Cancelled = true;
+            graceTimer.Stop(); stallTimer.Stop();
+            Settled = false;
+
+            int chromeH = T.S(44) + T.S(30);
+            req = new LoadRequest();
+            req.Gen = gen; req.Path = path; req.Scale = scale; req.Host = this;
+            req.MaxContent = new Size((int)(workArea.Width * 0.80), (int)(workArea.Height * 0.86) - chromeH);
+            if (!Visible) { showTimer.Stop(); showTimer.Start(); }
+            Loader.Start(req);
+        }
+
+        // ---------------------------------------------------------------- results from the loader
+
+        public void Post(LoadRequest r, Action a)
+        {
+            try { BeginInvoke((MethodInvoker)delegate { if (r.Gen == gen && active) a(); }); }
+            catch { }
+        }
+
+        public void PostContent(LoadRequest r, View v, FileMeta m)
+        {
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (r.Gen == gen && active) OnContent(v, m);
+                    else if (v != null) v.Dispose();
+                });
+            }
+            catch { if (v != null) v.Dispose(); }
+        }
+
+        public void InvalidateFromAnyThread()
+        {
+            try { BeginInvoke((MethodInvoker)delegate { Invalidate(); }); } catch { }
+        }
+
+        public void OnMeta(FileMeta m, bool expectsContent)
+        {
+            DisposeMeta(ref pendingMeta, m);
+            pendingMeta = m;
+            if (!expectsContent) { ShowInfo(m, false); return; }
+            // Rich content usually lands within a few milliseconds. Only fall back to the info card if it does not.
+            graceTimer.Start();
+            stallTimer.Start();
+        }
+
+        void OnContent(View v, FileMeta m)
+        {
+            graceTimer.Stop(); stallTimer.Stop();
+            if (v != null) { SetView(v); return; }
+            ShowInfo(m, false);
+        }
+
+        public void OnMetaChanged(FileMeta m)
+        {
+            if (view == null || view.Meta != m) return;
+            if (view is InfoView) Relayout();
+            Invalidate();
+        }
+
+        public void OnDone() { Settled = true; }
+
+        void ShowPlaceholder()
+        {
+            if (!active || Visible || currentPath == null) return;
+            FileMeta m = new FileMeta();
+            m.Path = currentPath; m.Name = System.IO.Path.GetFileName(currentPath); m.Exists = true; m.TypeName = "";
+            InfoView iv = new InfoView(m);
+            iv.Loading = true;
+            SetView(iv);
+        }
+
+        void ShowInfo(FileMeta m, bool loading)
+        {
+            if (m == null) return;
+            InfoView iv = view as InfoView;
+            if (iv != null && iv.Meta == m) { iv.Loading = loading; Relayout(); Invalidate(); return; }
+            iv = new InfoView(m);
+            iv.Loading = loading;
+            SetView(iv);
+        }
+
+        void StopLoadingHint()
+        {
+            InfoView iv = view as InfoView;
+            if (iv != null && iv.Loading) { iv.Loading = false; Relayout(); Invalidate(); }
+        }
+
+        void SetView(View v)
+        {
+            View old = view;
+            view = v;
+            viewCapture = false;
+            if (old != null)
+            {
+                FileMeta om = old.Meta;
+                old.Dispose();
+                if (om != pendingMeta && (v == null || om != v.Meta)) om.Dispose();
+            }
+            if (v == null) return;
+            showTimer.Stop();
+            v.Host = this;
+            v.Attach();
+            Relayout();
+            Present();
+            Invalidate();
+        }
+
+        void DisposeMeta(ref FileMeta m, FileMeta replacement)
+        {
+            if (m != null && m != replacement && (view == null || view.Meta != m)) m.Dispose();
+            m = null;
+        }
+
+        // ---------------------------------------------------------------- window
+
+        int HeaderH { get { return T.S(44); } }
+        int FooterH { get { return view != null && !view.FullBleed ? T.S(30) : 0; } }
+
+        void Relayout()
+        {
+            if (view == null) return;
+            Size max = req != null ? req.MaxContent : new Size(workArea.Width / 2, workArea.Height / 2);
+            Size c = view.Preferred(max);
+            int w = c.Width, h = view.FullBleed ? c.Height : c.Height + HeaderH + FooterH;
+            w = Math.Min(w, workArea.Width - T.S(40)); h = Math.Min(h, workArea.Height - T.S(40));
+            Rectangle b = new Rectangle(workArea.Left + (workArea.Width - w) / 2, workArea.Top + (workArea.Height - h) / 2, w, h);
+            if (SnapshotMode) b.Location = new Point(-32000, -32000);
+            if (Bounds != b) Bounds = b;
+        }
+
+        void Present()
+        {
+            if (Visible) { BringToTop(false); return; }
+            if (SnapshotMode) { BringToTop(true); return; }
+            Opacity = 0;
+            BringToTop(true);
+            fadeTimer.Start();
+        }
+
+        /// <summary>
+        /// Puts the window above everything else without taking focus. The always-on-top flag given at
+        /// creation is not enough: Windows can drop it later, and a window that never activates then
+        /// sinks to the bottom of the stack and opens behind everything. So it is re-asserted on every show.
+        /// </summary>
+        void BringToTop(bool show)
+        {
+            Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0,
+                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | (show ? Native.SWP_SHOWWINDOW : 0));
+        }
+
+        void Fade()
+        {
+            double o = Opacity + 0.25;
+            if (o >= 1) { Opacity = 1; fadeTimer.Stop(); BringToTop(false); }   // leaving layered mode rewrites window styles
+            else Opacity = o;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            switch (m.Msg)
+            {
+                case Native.WM_MOUSEACTIVATE:
+                    m.Result = new IntPtr(Native.MA_NOACTIVATE);
+                    return;
+                case Native.WM_NCLBUTTONDBLCLK:
+                    return;
+                case Native.WM_NCHITTEST:
+                    if (T != null)
+                    {
+                        long l = m.LParam.ToInt64();
+                        Point p = PointToClient(new Point((short)(l & 0xFFFF), (short)((l >> 16) & 0xFFFF)));
+                        if (p.Y < HeaderH && !rcOpen.Contains(p) && !rcClose.Contains(p)) { m.Result = new IntPtr(Native.HTCAPTION); return; }
+                    }
+                    break;
+            }
+            base.WndProc(ref m);
+        }
+
+        // ---------------------------------------------------------------- painting
+
+        const TextFormatFlags Plain = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+
+        string OpenLabel
+        {
+            get
+            {
+                FileMeta m = view.Meta;
+                return m.IsDir || string.IsNullOrEmpty(m.OpenWith) ? "Open" : "Open with " + m.OpenWith;
+            }
+        }
+
+        void LayoutChrome()
+        {
+            int bh = T.S(28), top = (HeaderH - bh) / 2;
+            rcClose = new Rectangle(ClientSize.Width - T.S(8) - T.S(34), top, T.S(34), bh);
+            if (!view.Meta.Exists || view.Meta.Icon == null && view.Meta.TypeName == "") { rcOpen = Rectangle.Empty; return; }
+            int tw = TextRenderer.MeasureText(OpenLabel, T.Small, Size.Empty, Plain).Width;
+            int bw = Math.Min(tw + T.S(24), ClientSize.Width / 2);
+            rcOpen = new Rectangle(rcClose.Left - T.S(6) - bw, top, bw, bh);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            if (T == null) return;
+            g.Clear(T.Bg);
+            if (view == null) return;
+            LayoutChrome();
+
+            Rectangle client = ClientRectangle;
+            int hh = HeaderH, fh = FooterH;
+            bool bleed = view.FullBleed;
+            Rectangle content = bleed ? client : new Rectangle(0, hh, client.Width, client.Height - hh - fh);
+            view.Paint(g, content);
+
+            if (!bleed)
+            {
+                using (SolidBrush chrome = new SolidBrush(T.Chrome))
+                using (Pen line = new Pen(T.Line))
+                {
+                    g.FillRectangle(chrome, 0, 0, client.Width, hh);
+                    g.DrawLine(line, 0, hh - 1, client.Width, hh - 1);
+                    g.FillRectangle(chrome, 0, client.Height - fh, client.Width, fh);
+                    g.DrawLine(line, 0, client.Height - fh, client.Width, client.Height - fh);
+                }
+
+                int x = T.S(14);
+                if (view.Meta.Icon != null)
+                {
+                    int isz = T.S(20);
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.DrawImage(view.Meta.Icon, new Rectangle(x, (hh - isz) / 2, isz, isz));
+                    g.InterpolationMode = InterpolationMode.Default;
+                    x += isz + T.S(9);
+                }
+                int titleRight = (rcOpen.IsEmpty ? rcClose.Left : rcOpen.Left) - T.S(12);
+                TextRenderer.DrawText(g, view.Meta.Name ?? "", T.Title, new Rectangle(x, 0, titleRight - x, hh - 1), T.Text,
+                    Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+
+                Rectangle fr = new Rectangle(T.S(14), client.Height - fh + 1, client.Width - T.S(28), fh - 1);
+                string right = view.StatusRight ?? "";
+                int rw = right.Length == 0 ? 0 : TextRenderer.MeasureText(right, T.Small, Size.Empty, Plain).Width;
+                if (rw > 0)
+                    TextRenderer.DrawText(g, right, T.Small, fr, T.Text2, Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.Right | TextFormatFlags.SingleLine);
+                TextRenderer.DrawText(g, view.StatusLeft ?? "", T.Small, new Rectangle(fr.X, fr.Y, fr.Width - rw - T.S(16), fr.Height), T.Text2,
+                    Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+            }
+
+            // buttons
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (!rcOpen.IsEmpty)
+            {
+                Rectangle br = new Rectangle(rcOpen.X, rcOpen.Y, rcOpen.Width - 1, rcOpen.Height - 1);
+                using (GraphicsPath p = Theme.RoundRect(br, T.S(6)))
+                using (SolidBrush fill = new SolidBrush(hot == 1 ? T.Hover : (bleed ? T.Bg : T.Chrome)))
+                using (Pen pen = new Pen(T.Line))
+                {
+                    g.FillPath(fill, p);
+                    g.DrawPath(pen, p);
+                }
+                TextRenderer.DrawText(g, OpenLabel, T.Small, rcOpen, T.Text,
+                    Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+            }
+            if (hot == 2)
+            {
+                using (GraphicsPath p = Theme.RoundRect(rcClose, T.S(6)))
+                using (SolidBrush fill = new SolidBrush(T.Hover))
+                    g.FillPath(fill, p);
+            }
+            g.SmoothingMode = SmoothingMode.Default;
+            TextRenderer.DrawText(g, "", T.Glyph, rcClose, hot == 2 ? T.Text : T.Text2,
+                Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine);
+        }
+
+        // ---------------------------------------------------------------- mouse
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int h = rcOpen.Contains(e.Location) ? 1 : rcClose.Contains(e.Location) ? 2 : 0;
+            if (h != hot) { hot = h; Invalidate(); }
+            if (view != null && viewCapture) view.MouseMove(e.Location);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            if (hot != 0) { hot = 0; Invalidate(); }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (view == null || e.Button != MouseButtons.Left) return;
+            if (rcClose.Contains(e.Location)) { ClosePreview(); return; }
+            if (rcOpen.Contains(e.Location)) { OpenFile(); return; }
+            if (view.MouseDown(e.Location)) { viewCapture = true; Capture = true; }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (viewCapture) { viewCapture = false; Capture = false; if (view != null) view.MouseUp(); }
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (view != null) view.Wheel(e.Delta, (ModifierKeys & Keys.Shift) != 0);
+        }
+
+        void OpenFile()
+        {
+            string p = currentPath;
+            ClosePreview();
+            try { if (p != null) Process.Start(new ProcessStartInfo(p) { UseShellExecute = true }); }
+            catch { }
+        }
+    }
+}
