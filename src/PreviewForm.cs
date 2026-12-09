@@ -24,6 +24,8 @@ namespace Glance
         public bool SnapshotMode;
         public bool? ForceDark;
         public bool Settled;
+        /// <summary>Stopwatch timestamp of the last OnDone, for timing runs (--snapshot).</summary>
+        public long SettledAt;
         public Action PreviewClosed;
 
         readonly KeyHook hook;
@@ -243,7 +245,7 @@ namespace Glance
             Invalidate();
         }
 
-        public void OnDone() { Settled = true; }
+        public void OnDone() { Settled = true; SettledAt = Stopwatch.GetTimestamp(); }
 
         void ShowPlaceholder()
         {
