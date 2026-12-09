@@ -595,18 +595,22 @@ namespace Glance
         }
 
         /// <summary>
-        /// Drags the previewed file out, exactly as if it were dragged from Explorer: into a mail, a chat, another
-        /// folder or an app. The window stays non-activating throughout, so Explorer keeps the keyboard.
+        /// Drags the previewed file out, exactly as if it were dragged from Explorer: the shell supplies the data and
+        /// the drag picture, so mail, chat, browsers and folders all accept it. Copy (or a shortcut) only, never a
+        /// move: dropping a preview somewhere should not take the file away from where it is. The window stays
+        /// non-activating throughout, so Explorer keeps the keyboard.
         /// </summary>
         void DragOut()
         {
             dragArmed = false;
             string p = currentPath;
             if (p == null) return;
-            DataObject data = new DataObject();
-            data.SetFileDropList(new System.Collections.Specialized.StringCollection { p });
-            data.SetText(p);
-            try { DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link); }
+            Capture = false;
+            try
+            {
+                Application.OleRequired();
+                Native.ShellDragFile(Handle, p, Native.DROPEFFECT_COPY | Native.DROPEFFECT_LINK);
+            }
             catch { }
         }
 

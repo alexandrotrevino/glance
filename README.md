@@ -80,7 +80,8 @@ Explorer keeps keyboard focus the whole time, so its own keys still act on the s
 | F2 | Rename (Explorer does this); the preview closes so the name box is visible |
 | Alt+R / Alt+Shift+R | Rotate a JPEG, PNG or BMP picture right / left, without losing quality |
 
-You can also drag the preview itself into a mail, a chat or another folder, just as if you were dragging the file.
+You can also drag the preview (the picture or text, or the file name in its title bar) into a mail, a chat or another folder,
+just as if you were dragging the file. It always copies, never moves.
 
 Rotating a JPEG only changes its orientation tag, as the Photos app does, so rotating it back restores the
 original file exactly. PNG and BMP pixels are turned and saved losslessly. The new file is written next to the
