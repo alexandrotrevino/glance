@@ -192,6 +192,8 @@ namespace Glance
     sealed class ImageView : View
     {
         Bitmap bmp;
+        /// <summary>Draw a checkerboard behind the picture, so transparent artwork (SVG) stays visible in either theme.</summary>
+        public bool Checkerboard;
 
         public ImageView(FileMeta meta, Bitmap b) : base(meta) { bmp = b; }
 
@@ -209,9 +211,21 @@ namespace Glance
             double k = Math.Min(1.0, Math.Min((double)r.Width / bmp.Width, (double)r.Height / bmp.Height));
             int w = Math.Max(1, (int)Math.Round(bmp.Width * k)), h = Math.Max(1, (int)Math.Round(bmp.Height * k));
             Rectangle d = new Rectangle(r.Left + (r.Width - w) / 2, r.Top + (r.Height - h) / 2, w, h);
+            if (Checkerboard) PaintChecker(g, d);
             if (k < 1.0) g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.DrawImage(bmp, d);
             g.InterpolationMode = InterpolationMode.Default;
+        }
+
+        void PaintChecker(Graphics g, Rectangle d)
+        {
+            int cell = T.S(8);
+            Color a = T.Dark ? Color.FromArgb(44, 44, 48) : Color.White, b = T.Dark ? Color.FromArgb(56, 56, 61) : Color.FromArgb(236, 236, 240);
+            using (SolidBrush ba = new SolidBrush(a)) g.FillRectangle(ba, d);
+            using (SolidBrush bb = new SolidBrush(b))
+                for (int y = d.Top; y < d.Bottom; y += cell)
+                    for (int x = d.Left + (((y - d.Top) / cell) % 2) * cell; x < d.Right; x += cell * 2)
+                        g.FillRectangle(bb, x, y, Math.Min(cell, d.Right - x), Math.Min(cell, d.Bottom - y));
         }
 
         public override void Dispose() { if (bmp != null) { bmp.Dispose(); bmp = null; } }

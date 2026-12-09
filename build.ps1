@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force $bin | Out-Null
 
 $refs = @(
     'System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
-    'System.IO.Compression.dll', 'System.Runtime.dll', 'System.Runtime.WindowsRuntime.dll',
+    'System.IO.Compression.dll', 'System.Xml.dll', 'System.Runtime.dll', 'System.Runtime.WindowsRuntime.dll',
     'System.Runtime.InteropServices.WindowsRuntime.dll'
 ) | ForEach-Object { "/r:$(Join-Path $fw $_)" }
 # The Windows PDF engine is described by Windows.winmd, which comes with the Windows SDK.
