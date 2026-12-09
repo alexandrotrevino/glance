@@ -1309,9 +1309,7 @@ namespace Glance
             Bitmap b = doc.Render((int)Math.Round(w * k), (int)Math.Round(h * k));
             string dims = Math.Round(w).ToString("N0") + " × " + Math.Round(h).ToString("N0");
             r.Host.Post(r, delegate { m.Dimensions = dims; r.Host.OnMetaChanged(m); });
-            ImageView v = new ImageView(m, b);
-            v.Checkerboard = true;
-            return v;
+            return new ImageView(m, b);   // transparent areas get the transparency grid automatically
         }
     }
 

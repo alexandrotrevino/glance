@@ -16,6 +16,8 @@ namespace Glance
         const int GraceMs = 200;        // wait this long for rich content before showing the info card
         const int StallMs = 8000;       // stop saying "Loading" after this long
         const int PollMs = 300;
+        const int OpenAnimMs = 170;     // fade in and rise into place
+        const int CloseAnimMs = 90;     // fade out
 
         public Theme T;
         public bool SnapshotMode;
@@ -36,8 +38,14 @@ namespace Glance
         int gen;
         bool active;
         Rectangle rcOpen, rcClose;
-        int hot;   // 0 none, 1 open, 2 close
+        int hot;       // 0 none, 1 open, 2 close
+        int pressed;   // which button the mouse went down on
         bool viewCapture;
+
+        // Window animation. The laid-out position is 'target'; while opening, the window sits a little below it.
+        readonly Stopwatch animClock = new Stopwatch();
+        Rectangle target;
+        bool opening, closing;
 
         public PreviewForm(KeyHook hook)
         {
@@ -54,7 +62,7 @@ namespace Glance
             stallTimer.Interval = StallMs; stallTimer.Tick += delegate { stallTimer.Stop(); StopLoadingHint(); };
             pollTimer.Interval = PollMs; pollTimer.Tick += delegate { Follow(); };
             nudgeTimer.Interval = 45; nudgeTimer.Tick += delegate { nudgeTimer.Stop(); Follow(); };
-            fadeTimer.Interval = 15; fadeTimer.Tick += delegate { Fade(); };
+            fadeTimer.Interval = 10; fadeTimer.Tick += delegate { Animate(); };
 
             IntPtr h = Handle;   // create the handle now so background threads can post to us
             int round = 2;
@@ -98,7 +106,10 @@ namespace Glance
                 T = new Theme(dark, dpiScale);
                 int border = ColorTranslator.ToWin32(T.Line);
                 Native.DwmSetWindowAttribute(Handle, 34 /*DWMWA_BORDER_COLOR*/, ref border, 4);
+                int darkFrame = dark ? 1 : 0;   // lets DWM draw a shadow and border that suit the theme
+                Native.DwmSetWindowAttribute(Handle, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, ref darkFrame, 4);
             }
+            if (closing) FinishClose(false);   // reopened mid-fade: this is the same session carrying on
             workArea = area; scale = dpiScale;
             active = true;
             if (hook != null) { hook.PreviewHwnd = Handle; hook.PreviewVisible = true; }
@@ -114,11 +125,30 @@ namespace Glance
             if (req != null) req.Cancelled = true;
             showTimer.Stop(); graceTimer.Stop(); stallTimer.Stop(); pollTimer.Stop(); nudgeTimer.Stop(); fadeTimer.Stop();
             if (hook != null) hook.PreviewVisible = false;
+            currentPath = null;
+            hot = 0; pressed = 0;
+            if (viewCapture) { viewCapture = false; Capture = false; }
+            opening = false;
+            if (Visible && !SnapshotMode && view != null)
+            {
+                // Fade out; the view stays on screen until the fade ends. A new preview cuts the fade short.
+                closing = true;
+                animClock.Restart();
+                fadeTimer.Start();
+                return;
+            }
+            FinishClose(true);
+        }
+
+        void FinishClose(bool notify)
+        {
+            closing = false;
+            fadeTimer.Stop();
             Hide();
+            Opacity = 1;
             SetView(null);
             DisposeMeta(ref pendingMeta, null);
-            currentPath = null;
-            if (PreviewClosed != null) PreviewClosed();
+            if (notify && PreviewClosed != null) PreviewClosed();
         }
 
         /// <summary>Called (via the hook) when a key that could move Explorer's selection was pressed.</summary>
@@ -273,6 +303,8 @@ namespace Glance
             w = Math.Min(w, workArea.Width - T.S(40)); h = Math.Min(h, workArea.Height - T.S(40));
             Rectangle b = new Rectangle(workArea.Left + (workArea.Width - w) / 2, workArea.Top + (workArea.Height - h) / 2, w, h);
             if (SnapshotMode) b.Location = new Point(-32000, -32000);
+            target = b;
+            if (opening) b.Offset(0, RiseOffset());
             if (Bounds != b) Bounds = b;
         }
 
@@ -281,9 +313,16 @@ namespace Glance
             if (Visible) { BringToTop(false); return; }
             if (SnapshotMode) { BringToTop(true); return; }
             Opacity = 0;
+            opening = true;
+            animClock.Restart();
+            Bounds = new Rectangle(target.X, target.Y + RiseOffset(), target.Width, target.Height);
             BringToTop(true);
             fadeTimer.Start();
         }
+
+        double OpenProgress { get { return Theme.EaseOut(animClock.ElapsedMilliseconds / (double)OpenAnimMs); } }
+
+        int RiseOffset() { return (int)Math.Round(T.S(10) * (1 - OpenProgress)); }
 
         /// <summary>
         /// Puts the window above everything else without taking focus. The always-on-top flag given at
@@ -296,11 +335,28 @@ namespace Glance
                 Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | (show ? Native.SWP_SHOWWINDOW : 0));
         }
 
-        void Fade()
+        /// <summary>One frame of the open or close animation.</summary>
+        void Animate()
         {
-            double o = Opacity + 0.25;
-            if (o >= 1) { Opacity = 1; fadeTimer.Stop(); BringToTop(false); }   // leaving layered mode rewrites window styles
-            else Opacity = o;
+            if (closing)
+            {
+                double t = animClock.ElapsedMilliseconds / (double)CloseAnimMs;
+                if (t >= 1) FinishClose(true);
+                else Opacity = 1 - t * t;   // ease in: lingers a moment, then drops away
+                return;
+            }
+            if (!opening) { fadeTimer.Stop(); return; }
+            double e = OpenProgress;
+            Point p = new Point(target.X, target.Y + RiseOffset());
+            if (Location != p) Location = p;
+            if (e >= 1)
+            {
+                opening = false;
+                Opacity = 1;
+                fadeTimer.Stop();
+                BringToTop(false);   // leaving layered mode rewrites window styles
+            }
+            else Opacity = Math.Max(0.01, e);
         }
 
         protected override void WndProc(ref Message m)
@@ -327,24 +383,30 @@ namespace Glance
         // ---------------------------------------------------------------- painting
 
         const TextFormatFlags Plain = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+        const string OpenGlyph = "", CloseGlyph = "";
+
+        /// <summary>Types where "Open" means "run this program", so the button says so. (Scripts keep "Open with Windows Script Host", which already says it.)</summary>
+        static readonly System.Collections.Generic.HashSet<string> RunsCode = new System.Collections.Generic.HashSet<string>(
+            "exe com scr cpl msi msp bat cmd hta pif appref-ms".Split(' '), StringComparer.OrdinalIgnoreCase);
 
         string OpenLabel
         {
             get
             {
                 FileMeta m = view.Meta;
+                if (!m.IsDir && RunsCode.Contains(System.IO.Path.GetExtension(m.Path).TrimStart('.'))) return "Run";
                 return m.IsDir || string.IsNullOrEmpty(m.OpenWith) ? "Open" : "Open with " + m.OpenWith;
             }
         }
 
         void LayoutChrome()
         {
-            int bh = T.S(28), top = (HeaderH - bh) / 2;
-            rcClose = new Rectangle(ClientSize.Width - T.S(8) - T.S(34), top, T.S(34), bh);
+            int bh = T.S(30), top = (HeaderH - bh) / 2;
+            rcClose = new Rectangle(ClientSize.Width - T.S(8) - T.S(36), top, T.S(36), bh);
             if (!view.Meta.Exists || view.Meta.Icon == null && view.Meta.TypeName == "") { rcOpen = Rectangle.Empty; return; }
-            int tw = TextRenderer.MeasureText(OpenLabel, T.Small, Size.Empty, Plain).Width;
-            int bw = Math.Min(tw + T.S(24), ClientSize.Width / 2);
-            rcOpen = new Rectangle(rcClose.Left - T.S(6) - bw, top, bw, bh);
+            int tw = TextRenderer.MeasureText(OpenLabel, T.Label, Size.Empty, Plain).Width;
+            int bw = Math.Min(tw + T.S(14) + T.S(8) + T.S(11) + T.S(14), ClientSize.Width / 2);
+            rcOpen = new Rectangle(rcClose.Left - T.S(4) - bw, top, bw, bh);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -377,9 +439,11 @@ namespace Glance
                 {
                     int isz = T.S(20);
                     g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                     g.DrawImage(view.Meta.Icon, new Rectangle(x, (hh - isz) / 2, isz, isz));
                     g.InterpolationMode = InterpolationMode.Default;
-                    x += isz + T.S(9);
+                    g.PixelOffsetMode = PixelOffsetMode.Default;
+                    x += isz + T.S(10);
                 }
                 int titleRight = (rcOpen.IsEmpty ? rcClose.Left : rcOpen.Left) - T.S(12);
                 TextRenderer.DrawText(g, view.Meta.Name ?? "", T.Title, new Rectangle(x, 0, titleRight - x, hh - 1), T.Text,
@@ -394,29 +458,46 @@ namespace Glance
                     Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
             }
 
-            // buttons
+            if (!rcOpen.IsEmpty) PaintOpenButton(g);
+            PaintCloseButton(g);
+        }
+
+        /// <summary>A Windows 11 style standard button: a subtly raised fill with a hairline edge, darker when pressed.</summary>
+        void PaintOpenButton(Graphics g)
+        {
+            Rectangle br = new Rectangle(rcOpen.X, rcOpen.Y, rcOpen.Width - 1, rcOpen.Height - 1);
+            bool down = pressed == 1 && hot == 1;
+            Color fill = down ? T.Pressed : hot == 1 ? T.Hover : T.Control;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            if (!rcOpen.IsEmpty)
+            using (GraphicsPath p = Theme.RoundRect(br, T.S(4)))
+            using (SolidBrush b = new SolidBrush(fill))
+            using (Pen pen = new Pen(T.Line))
             {
-                Rectangle br = new Rectangle(rcOpen.X, rcOpen.Y, rcOpen.Width - 1, rcOpen.Height - 1);
-                using (GraphicsPath p = Theme.RoundRect(br, T.S(6)))
-                using (SolidBrush fill = new SolidBrush(hot == 1 ? T.Hover : (bleed ? T.Bg : T.Chrome)))
-                using (Pen pen = new Pen(T.Line))
-                {
-                    g.FillPath(fill, p);
-                    g.DrawPath(pen, p);
-                }
-                TextRenderer.DrawText(g, OpenLabel, T.Small, rcOpen, T.Text,
-                    Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
-            }
-            if (hot == 2)
-            {
-                using (GraphicsPath p = Theme.RoundRect(rcClose, T.S(6)))
-                using (SolidBrush fill = new SolidBrush(T.Hover))
-                    g.FillPath(fill, p);
+                g.FillPath(b, p);
+                g.DrawPath(pen, p);
             }
             g.SmoothingMode = SmoothingMode.Default;
-            TextRenderer.DrawText(g, "", T.Glyph, rcClose, hot == 2 ? T.Text : T.Text2,
+
+            Color ink = down ? T.Text2 : T.Text;
+            int gx = rcOpen.X + T.S(12), gw = T.S(14);
+            TextRenderer.DrawText(g, OpenGlyph, T.GlyphSmall, new Rectangle(gx, rcOpen.Y, gw, rcOpen.Height), down ? T.Text3 : T.Text2,
+                Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine);
+            int lx = gx + gw + T.S(8);
+            TextRenderer.DrawText(g, OpenLabel, T.Label, new Rectangle(lx, rcOpen.Y, rcOpen.Right - T.S(12) - lx, rcOpen.Height), ink,
+                Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+        }
+
+        void PaintCloseButton(Graphics g)
+        {
+            if (hot == 2)
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath p = Theme.RoundRect(rcClose, T.S(4)))
+                using (SolidBrush fill = new SolidBrush(pressed == 2 ? T.Pressed : T.Hover))
+                    g.FillPath(fill, p);
+                g.SmoothingMode = SmoothingMode.Default;
+            }
+            TextRenderer.DrawText(g, CloseGlyph, T.Glyph, rcClose, hot == 2 ? T.Text : T.Text2,
                 Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine);
         }
 
@@ -424,32 +505,47 @@ namespace Glance
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
+            if (view == null || !active) return;
             int h = rcOpen.Contains(e.Location) ? 1 : rcClose.Contains(e.Location) ? 2 : 0;
             if (h != hot) { hot = h; Invalidate(); }
-            if (view != null && viewCapture) view.MouseMove(e.Location);
+            if (viewCapture) view.MouseMove(e.Location);
+            else if (pressed == 0) view.Hover(e.Location);
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             if (hot != 0) { hot = 0; Invalidate(); }
+            if (view != null && !viewCapture) view.Hover(new Point(-1, -1));
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
-            if (view == null || e.Button != MouseButtons.Left) return;
-            if (rcClose.Contains(e.Location)) { ClosePreview(); return; }
-            if (rcOpen.Contains(e.Location)) { OpenFile(); return; }
+            if (view == null || !active || e.Button != MouseButtons.Left) return;
+            int h = rcOpen.Contains(e.Location) ? 1 : rcClose.Contains(e.Location) ? 2 : 0;
+            if (h != 0) { pressed = h; hot = h; Capture = true; Invalidate(); return; }
             if (view.MouseDown(e.Location)) { viewCapture = true; Capture = true; }
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
+            if (pressed != 0)
+            {
+                // Like any button, it acts on release, and only if the pointer is still over it.
+                int p = pressed;
+                pressed = 0;
+                Capture = false;
+                Invalidate();
+                if (!active) return;
+                if (p == 1 && rcOpen.Contains(e.Location)) OpenFile();
+                else if (p == 2 && rcClose.Contains(e.Location)) ClosePreview();
+                return;
+            }
             if (viewCapture) { viewCapture = false; Capture = false; if (view != null) view.MouseUp(); }
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
-            if (view != null) view.Wheel(e.Delta, (ModifierKeys & Keys.Shift) != 0);
+            if (view != null && active) view.Wheel(e.Delta, (ModifierKeys & Keys.Shift) != 0);
         }
 
         void OpenFile()

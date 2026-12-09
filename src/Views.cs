@@ -27,17 +27,19 @@ namespace Glance
         public virtual bool MouseDown(Point p) { return false; }
         public virtual void MouseMove(Point p) { }
         public virtual void MouseUp() { }
+        /// <summary>The pointer moved without a button held; (-1,-1) when it left the window.</summary>
+        public virtual void Hover(Point p) { }
         public virtual void Dispose() { }
 
         protected const TextFormatFlags Plain = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
     }
 
-    /// <summary>Vertical scrolling with a slim, draggable indicator.</summary>
+    /// <summary>Vertical scrolling with a slim indicator that widens into a draggable bar when the pointer comes near.</summary>
     abstract class ScrollView : View
     {
         protected int ScrollY, ContentH;
         protected Rectangle Viewport;
-        bool dragging; int dragOffset;
+        bool dragging, near; int dragOffset;
 
         protected ScrollView(FileMeta meta) : base(meta) { }
 
@@ -51,7 +53,8 @@ namespace Glance
             int track = Viewport.Height - T.S(8);
             int th = (int)Math.Max(T.S(32), (long)track * Viewport.Height / ContentH);
             int ty = Viewport.Top + T.S(4) + (int)((long)(track - th) * ScrollY / Math.Max(1, MaxScroll));
-            return new Rectangle(Viewport.Right - T.S(10), ty, T.S(6), th);
+            int w = dragging || near ? T.S(8) : T.S(4);
+            return new Rectangle(Viewport.Right - T.S(4) - w, ty, w, th);
         }
 
         protected void PaintThumb(Graphics g)
@@ -59,10 +62,23 @@ namespace Glance
             Rectangle t = Thumb();
             if (t.IsEmpty) return;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (dragging || near)
+            {
+                Rectangle track = new Rectangle(t.X, Viewport.Top + T.S(4), t.Width, Viewport.Height - T.S(8));
+                using (GraphicsPath p = Theme.RoundRect(track, t.Width / 2))
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(T.Dark ? 60 : 90, T.Track)))
+                    g.FillPath(b, p);
+            }
             using (GraphicsPath p = Theme.RoundRect(t, t.Width / 2))
-            using (SolidBrush b = new SolidBrush(Color.FromArgb(dragging ? 230 : 150, T.Thumb)))
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(dragging ? 235 : near ? 200 : 140, T.Thumb)))
                 g.FillPath(b, p);
             g.SmoothingMode = SmoothingMode.Default;
+        }
+
+        public override void Hover(Point p)
+        {
+            bool n = MaxScroll > 0 && Viewport.Contains(p) && p.X >= Viewport.Right - T.S(18);
+            if (n != near) { near = n; Host.Invalidate(); }
         }
 
         public override void Wheel(int delta, bool horizontal)
@@ -107,12 +123,15 @@ namespace Glance
 
         const TextFormatFlags NameFlags = Plain | TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.EndEllipsis;
 
-        int Pad { get { return T.S(36); } }
-        int IconSize { get { return T.S(148); } }
+        int Pad { get { return T.S(40); } }
+        int TopPad { get { return T.S(56); } }      // clears the floating Open and close buttons
+        int BottomPad { get { return T.S(44); } }
+        int IconSize { get { return T.S(144); } }
         int Width { get { return T.S(680); } }
-        int ColX { get { return Pad + IconSize + T.S(34); } }
+        int ColX { get { return Pad + IconSize + T.S(36); } }
         int ColW { get { return Width - ColX - Pad; } }
-        int RowH { get { return T.S(25); } }
+        int RowH { get { return T.S(26); } }
+        int LabelW { get { return T.S(96); } }
 
         int NameHeight()
         {
@@ -121,17 +140,19 @@ namespace Glance
             return Math.Max(oneLine, Math.Min(h, oneLine * 2));
         }
 
+        bool HasCapacity { get { return Meta.IsDrive && Meta.DriveTotal > 0; } }
+
         int TextBlockHeight(int rows)
         {
-            int h = NameHeight() + T.S(6) + T.S(20) + T.S(18) + rows * RowH;
-            if (Meta.IsDrive && Meta.DriveTotal > 0) h += T.S(22);
-            if (Loading) h += T.S(26);
+            int h = NameHeight() + T.S(4) + T.S(20) + T.S(14) + T.S(12) + rows * RowH;
+            if (HasCapacity) h += T.S(26);
+            if (Loading) h += T.S(30);
             return h;
         }
 
         public override Size Preferred(Size max)
         {
-            int h = Math.Max(IconSize, TextBlockHeight(Meta.Rows().Count)) + T.S(52) + T.S(40);
+            int h = Math.Max(IconSize, TextBlockHeight(Meta.Rows().Count)) + TopPad + BottomPad;
             return new Size(Width, Math.Max(T.S(300), h));
         }
 
@@ -139,9 +160,9 @@ namespace Glance
         {
             List<KeyValuePair<string, string>> rows = Meta.Rows();
             int blockH = TextBlockHeight(rows.Count);
-            int top = r.Top + T.S(52), avail = r.Height - T.S(52) - T.S(40);
+            int top = r.Top + TopPad, avail = r.Height - TopPad - BottomPad;
 
-            // icon
+            // icon, optically centred against the text block
             Rectangle ir = new Rectangle(r.Left + Pad, top + Math.Max(0, (avail - IconSize) / 2), IconSize, IconSize);
             if (Meta.Icon != null)
             {
@@ -155,36 +176,43 @@ namespace Glance
             int x = r.Left + ColX, y = top + Math.Max(0, (avail - blockH) / 2);
             int nameH = NameHeight();
             TextRenderer.DrawText(g, Meta.Name ?? "", T.Name, new Rectangle(x, y, ColW, nameH), T.Text, NameFlags);
-            y += nameH + T.S(6);
+            y += nameH + T.S(4);
             TextRenderer.DrawText(g, Meta.TypeName ?? "", T.Body, new Rectangle(x, y, ColW, T.S(20)), T.Text2, Plain | TextFormatFlags.EndEllipsis);
-            y += T.S(20) + T.S(9);
+            y += T.S(20) + T.S(14);
             using (Pen pen = new Pen(T.Line)) g.DrawLine(pen, x, y, x + ColW, y);
-            y += T.S(9);
+            y += T.S(12);
 
-            int labelW = T.S(92);
             foreach (KeyValuePair<string, string> row in rows)
             {
-                TextRenderer.DrawText(g, row.Key, T.Body, new Rectangle(x, y, labelW, RowH), T.Text2, Plain | TextFormatFlags.VerticalCenter);
+                TextRenderer.DrawText(g, row.Key, T.Label, new Rectangle(x, y, LabelW, RowH), T.Text3, Plain | TextFormatFlags.VerticalCenter);
                 TextFormatFlags vf = Plain | TextFormatFlags.VerticalCenter | (row.Key == "Where" ? TextFormatFlags.PathEllipsis : TextFormatFlags.EndEllipsis);
-                TextRenderer.DrawText(g, row.Value, T.Body, new Rectangle(x + labelW, y, ColW - labelW, RowH), T.Text, vf);
+                TextRenderer.DrawText(g, row.Value, T.Body, new Rectangle(x + LabelW, y, ColW - LabelW, RowH), T.Text, vf);
                 y += RowH;
             }
 
-            if (Meta.IsDrive && Meta.DriveTotal > 0)
+            if (HasCapacity)
             {
-                Rectangle bar = new Rectangle(x, y + T.S(10), ColW, T.S(6));
+                Rectangle bar = new Rectangle(x, y + T.S(12), ColW, T.S(6));
                 double used = 1.0 - (double)Meta.DriveFree / Meta.DriveTotal;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 using (GraphicsPath p = Theme.RoundRect(bar, bar.Height / 2)) using (SolidBrush b = new SolidBrush(T.Track)) g.FillPath(b, p);
                 Rectangle fill = new Rectangle(bar.X, bar.Y, Math.Max(bar.Height, (int)(bar.Width * used)), bar.Height);
                 using (GraphicsPath p = Theme.RoundRect(fill, fill.Height / 2))
-                using (SolidBrush b = new SolidBrush(used > 0.9 ? Color.FromArgb(232, 72, 60) : T.Accent)) g.FillPath(b, p);
+                using (SolidBrush b = new SolidBrush(used > 0.9 ? T.Critical : T.Accent)) g.FillPath(b, p);
                 g.SmoothingMode = SmoothingMode.Default;
-                y += T.S(22);
+                y += T.S(26);
             }
 
             if (Loading)
-                TextRenderer.DrawText(g, "Loading preview…", T.Small, new Rectangle(x, y + T.S(6), ColW, T.S(20)), T.Text3, Plain);
+            {
+                // a small accent dot reads as "in progress" without the noise of a spinner
+                int d = T.S(6), ly = y + T.S(10);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (SolidBrush b = new SolidBrush(T.Accent)) g.FillEllipse(b, x, ly + (T.S(20) - d) / 2, d, d);
+                g.SmoothingMode = SmoothingMode.Default;
+                TextRenderer.DrawText(g, "Loading preview\u2026", T.Label, new Rectangle(x + d + T.S(8), ly, ColW - d - T.S(8), T.S(20)), T.Text3,
+                    Plain | TextFormatFlags.VerticalCenter);
+            }
         }
     }
 
@@ -192,10 +220,30 @@ namespace Glance
     sealed class ImageView : View
     {
         Bitmap bmp;
-        /// <summary>Draw a checkerboard behind the picture, so transparent artwork (SVG) stays visible in either theme.</summary>
-        public bool Checkerboard;
+        readonly bool translucent;
 
-        public ImageView(FileMeta meta, Bitmap b) : base(meta) { bmp = b; }
+        public ImageView(FileMeta meta, Bitmap b) : base(meta) { bmp = b; translucent = HasTransparency(b); }
+
+        /// <summary>
+        /// Whether any pixel is see-through, so a transparency grid belongs behind it. Runs on the loader thread;
+        /// opaque formats arrive without an alpha channel and are answered without looking at a pixel.
+        /// </summary>
+        static unsafe bool HasTransparency(Bitmap b)
+        {
+            if (b == null || !Image.IsAlphaPixelFormat(b.PixelFormat)) return false;
+            System.Drawing.Imaging.BitmapData d = b.LockBits(new Rectangle(0, 0, b.Width, b.Height),
+                System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try
+            {
+                for (int y = 0; y < d.Height; y++)
+                {
+                    byte* row = (byte*)d.Scan0 + (long)y * d.Stride;
+                    for (int x = 0; x < d.Width; x++) if (row[x * 4 + 3] != 255) return true;
+                }
+                return false;
+            }
+            finally { b.UnlockBits(d); }
+        }
 
         public override Size Preferred(Size max)
         {
@@ -211,21 +259,35 @@ namespace Glance
             double k = Math.Min(1.0, Math.Min((double)r.Width / bmp.Width, (double)r.Height / bmp.Height));
             int w = Math.Max(1, (int)Math.Round(bmp.Width * k)), h = Math.Max(1, (int)Math.Round(bmp.Height * k));
             Rectangle d = new Rectangle(r.Left + (r.Width - w) / 2, r.Top + (r.Height - h) / 2, w, h);
-            if (Checkerboard) PaintChecker(g, d);
-            if (k < 1.0) g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            // Letterboxing sits on a slightly recessed backdrop so the picture's edges read clearly.
+            if (d.Width < r.Width || d.Height < r.Height)
+                using (SolidBrush well = new SolidBrush(T.Well)) g.FillRectangle(well, r);
+            if (translucent) PaintChecker(g, d);
+            if (k < 1.0) { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.PixelOffsetMode = PixelOffsetMode.HighQuality; }
             g.DrawImage(bmp, d);
             g.InterpolationMode = InterpolationMode.Default;
+            g.PixelOffsetMode = PixelOffsetMode.Default;
         }
 
         void PaintChecker(Graphics g, Rectangle d)
         {
-            int cell = T.S(8);
-            Color a = T.Dark ? Color.FromArgb(44, 44, 48) : Color.White, b = T.Dark ? Color.FromArgb(56, 56, 61) : Color.FromArgb(236, 236, 240);
-            using (SolidBrush ba = new SolidBrush(a)) g.FillRectangle(ba, d);
-            using (SolidBrush bb = new SolidBrush(b))
-                for (int y = d.Top; y < d.Bottom; y += cell)
-                    for (int x = d.Left + (((y - d.Top) / cell) % 2) * cell; x < d.Right; x += cell * 2)
-                        g.FillRectangle(bb, x, y, Math.Min(cell, d.Right - x), Math.Min(cell, d.Bottom - y));
+            int c = T.S(8);
+            using (Bitmap tile = new Bitmap(c * 2, c * 2))
+            {
+                using (Graphics tg = Graphics.FromImage(tile))
+                using (SolidBrush a = new SolidBrush(T.Dark ? Color.FromArgb(56, 56, 56) : Color.FromArgb(255, 255, 255)))
+                using (SolidBrush b = new SolidBrush(T.Dark ? Color.FromArgb(44, 44, 44) : Color.FromArgb(232, 232, 232)))
+                {
+                    tg.FillRectangle(a, 0, 0, c * 2, c * 2);
+                    tg.FillRectangle(b, c, 0, c, c);
+                    tg.FillRectangle(b, 0, c, c, c);
+                }
+                using (TextureBrush tb = new TextureBrush(tile))
+                {
+                    tb.TranslateTransform(d.X, d.Y);
+                    g.FillRectangle(tb, d);
+                }
+            }
         }
 
         public override void Dispose() { if (bmp != null) { bmp.Dispose(); bmp = null; } }
@@ -253,10 +315,10 @@ namespace Glance
             if (lineH > 0) return;
             Size s = TextRenderer.MeasureText("0000000000", T.Mono, Size.Empty, Plain);
             charW = Math.Max(1, s.Width / 10);
-            lineH = s.Height + T.S(3);
+            lineH = s.Height + T.S(5);
         }
 
-        int Gutter { get { return (lines.Length.ToString().Length + 1) * charW + T.S(22); } }
+        int Gutter { get { return (lines.Length.ToString().Length + 1) * charW + T.S(28); } }
 
         public override Size Preferred(Size max)
         {
@@ -296,10 +358,14 @@ namespace Glance
                 TextRenderer.DrawText(g, lines[i], T.Mono, new Point(r.Left + gutter - scrollX, y), T.Text, f);
             }
             g.SetClip(r);
+            // line numbers sit in their own quiet strip, divided from the text by a hairline
+            int strip = gutter - T.S(12);
+            using (SolidBrush gb = new SolidBrush(T.Gutter)) g.FillRectangle(gb, r.Left, r.Top, strip, r.Height);
+            using (Pen ln = new Pen(T.Line)) g.DrawLine(ln, r.Left + strip, r.Top, r.Left + strip, r.Bottom);
             for (int i = first; i <= last; i++)
             {
                 int y = r.Top + pad + i * lineH - ScrollY;
-                Rectangle nr = new Rectangle(r.Left, y, gutter - T.S(14), lineH);
+                Rectangle nr = new Rectangle(r.Left, y, strip - T.S(10), lineH);
                 TextRenderer.DrawText(g, (i + 1).ToString(), T.Mono, nr, T.Text3, f | TextFormatFlags.Right);
             }
             g.ResetClip();

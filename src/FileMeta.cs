@@ -16,7 +16,7 @@ namespace Glance
         public Bitmap Icon;
 
         // Filled in later, as they become known.
-        public string Dimensions, Duration, Contains, FolderSize, Note;
+        public string Dimensions, Duration, Contains, FolderSize, Note, Signature, Origin;
         public List<KeyValuePair<string, string>> Extra;   // kind-specific facts, e.g. a Google Drive file's account and link
         public long DriveTotal, DriveFree;
         public string DriveFormat;
@@ -61,6 +61,8 @@ namespace Glance
             Add(r, "Modified", When(Modified));
             Add(r, "Created", When(Created));
             Add(r, "Where", System.IO.Path.GetDirectoryName(Path));
+            Add(r, "Signature", Signature);
+            Add(r, "Origin", Origin);
             if (OnlineOnly) Add(r, "Status", "Online-only — not downloaded to this PC");
             Add(r, "Note", Note);
             return r;

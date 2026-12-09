@@ -230,8 +230,23 @@ namespace Glance
             if (!m.Exists || m.IsDrive || r.Cancelled) return;
             if (m.IsDir) { FolderStats(r, m); return; }
             if (m.OnlineOnly) return;
+            try { Provenance(r, m, ext); } catch { }
             if (MediaExts.Contains(ext)) MediaProps(r, m);
             else if (ArchiveExts.Contains(ext)) ArchiveStats(r, m);
+        }
+
+        /// <summary>Where the file came from, and for programs and installers, who signed it and whether it is intact.</summary>
+        static void Provenance(LoadRequest r, FileMeta m, string ext)
+        {
+            string origin = null;
+            try { origin = Trust.Origin(m.Path); } catch { }
+            if (origin != null) r.Host.Post(r, delegate { m.Origin = origin; r.Host.OnMetaChanged(m); });
+
+            if (!Trust.SignableExts.Contains(ext) || r.Cancelled) return;
+            r.Host.Post(r, delegate { m.Signature = "Checking…"; r.Host.OnMetaChanged(m); });
+            string sig;
+            try { sig = Trust.Describe(m.Path, m.Size); } catch { sig = "Could not be checked"; }
+            r.Host.Post(r, delegate { m.Signature = sig; r.Host.OnMetaChanged(m); });
         }
 
         static void MediaProps(LoadRequest r, FileMeta m)

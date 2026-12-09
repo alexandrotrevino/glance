@@ -12,7 +12,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Glance")]
 [assembly: AssemblyProduct("Glance")]
 [assembly: AssemblyDescription("Press Space in File Explorer to preview the selected file.")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyCopyright("Glance contributors")]
+// Version numbers are stamped by build.ps1 (see -Version) into obj\Version.cs.
 
 namespace Glance
 {
