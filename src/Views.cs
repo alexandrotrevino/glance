@@ -147,8 +147,12 @@ namespace Glance
             int h = NameHeight() + T.S(4) + T.S(20) + T.S(14) + T.S(12) + rows * RowH;
             if (HasCapacity) h += T.S(26);
             if (Loading) h += T.S(30);
+            h += EntriesHeight;
             return h;
         }
+
+        int EntryCount { get { return Meta.Entries == null ? 0 : Meta.Entries.Count; } }
+        int EntriesHeight { get { return EntryCount == 0 ? 0 : T.S(16) + RowH + EntryCount * RowH; } }
 
         public override Size Preferred(Size max)
         {
@@ -201,6 +205,29 @@ namespace Glance
                 using (SolidBrush b = new SolidBrush(used > 0.9 ? T.Critical : T.Accent)) g.FillPath(b, p);
                 g.SmoothingMode = SmoothingMode.Default;
                 y += T.S(26);
+            }
+
+            if (EntryCount > 0)
+            {
+                // A peek inside: the folder's newest items, or what sits at the top of an archive.
+                y += T.S(16);
+                TextRenderer.DrawText(g, Meta.EntriesTitle ?? "", T.Label, new Rectangle(x, y, ColW, RowH), T.Text3,
+                    Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                y += RowH;
+                int gw = T.S(22);
+                foreach (FileMeta.Entry en in Meta.Entries)
+                {
+                    TextRenderer.DrawText(g, en.IsDir ? "\uE8B7" : "\uE7C3", T.GlyphSmall, new Rectangle(x, y, gw, RowH), T.Text3,
+                        Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                    string detail = en.Detail ?? "";
+                    int dw = detail.Length == 0 ? 0 : Math.Min(ColW / 2, TextRenderer.MeasureText(detail, T.Small, Size.Empty, Plain).Width + T.S(2));
+                    if (dw > 0)
+                        TextRenderer.DrawText(g, detail, T.Small, new Rectangle(x + ColW - dw, y, dw, RowH), T.Text2,
+                            Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.Right | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                    TextRenderer.DrawText(g, en.Name, T.Body, new Rectangle(x + gw, y, ColW - gw - dw - T.S(12), RowH), T.Text,
+                        Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                    y += RowH;
+                }
             }
 
             if (Loading)
@@ -305,6 +332,11 @@ namespace Glance
         {
             this.lines = lines; this.maxLen = maxLen; this.encoding = encoding; this.note = note;
         }
+
+        /// <summary>The lines as shown (tabs as spaces, very long lines cut), joined for the clipboard.</summary>
+        public string AllText() { return string.Join("\r\n", lines); }
+        /// <summary>True when only the start of the file was read.</summary>
+        public bool Partial { get { return note != null && note.StartsWith("Showing the first"); } }
 
         public override string StatusLeft { get { return Meta.Summary() + "  ·  " + encoding; } }
         public override string StatusRight { get { return note; } }

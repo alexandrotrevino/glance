@@ -19,6 +19,9 @@ namespace Glance
         public string Dimensions, Duration, Contains, FolderSize, Note, Signature, Origin;
         public List<KeyValuePair<string, string>> Extra;   // kind-specific facts, e.g. a Google Drive file's account and link
         public long DriveTotal, DriveFree;
+        /// <summary>A peek inside a folder or archive: a few of the items it holds, and what the list shows.</summary>
+        public List<Entry> Entries;
+        public string EntriesTitle;
         public string DriveFormat;
 
         public string Summary()
@@ -92,11 +95,46 @@ namespace Glance
             return t.ToString(t.Year == today.Year ? "MMMM d" : "MMMM d, yyyy", CultureInfo.CurrentCulture) + " at " + time;
         }
 
+        /// <summary>A compact date for lists: "Today 14:05", "Mar 3", "Mar 3, 2023".</summary>
+        public static string Short(DateTime t)
+        {
+            if (t.Year < 1980) return "";
+            DateTime today = DateTime.Today;
+            if (t.Date == today) return "Today " + t.ToString("t", CultureInfo.CurrentCulture);
+            if (t.Date == today.AddDays(-1)) return "Yesterday";
+            return t.ToString(t.Year == today.Year ? "MMM d" : "MMM d, yyyy", CultureInfo.CurrentCulture);
+        }
+
         public static string Span(TimeSpan t)
         {
             return t.TotalHours >= 1
                 ? string.Format("{0}:{1:00}:{2:00}", (int)t.TotalHours, t.Minutes, t.Seconds)
                 : string.Format("{0}:{1:00}", t.Minutes, t.Seconds);
+        }
+
+        public sealed class Entry
+        {
+            public string Name, Detail;
+            public bool IsDir;
+
+            public Entry(string name, bool isDir, string detail)
+            {
+                Name = Clean(name); IsDir = isDir; Detail = detail;
+            }
+
+            /// <summary>Names inside an archive are whatever its author wrote: keep them to bounded, printable text, with no
+            /// direction overrides that could make "invoice_cod.exe" read as "invoice_exe.doc".</summary>
+            static string Clean(string s)
+            {
+                if (string.IsNullOrEmpty(s)) return "(no name)";
+                System.Text.StringBuilder b = new System.Text.StringBuilder(Math.Min(s.Length, 160));
+                foreach (char c in s)
+                {
+                    if (b.Length >= 160) { b.Append('…'); break; }
+                    b.Append(char.IsControl(c) || (c >= '\u202A' && c <= '\u202E') || (c >= '\u2066' && c <= '\u2069') ? '\uFFFD' : c);
+                }
+                return b.ToString();
+            }
         }
 
         public void Dispose()

@@ -277,25 +277,65 @@ namespace Glance
             catch { return null; }
         }
 
+        const int PeekItems = 8;
+
+        /// <summary>
+        /// Counts the files in a zip and lists what sits at its top level. Only the archive's index (its central
+        /// directory) is read: nothing is decompressed or extracted, nothing is written to disk, and names are
+        /// only ever drawn as text, so a hostile archive (a zip bomb, "../" paths, odd names) has nothing to act on.
+        /// </summary>
         static void ArchiveStats(LoadRequest r, FileMeta m)
         {
             int count = 0; long total = 0;
+            Dictionary<string, long> topSize = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> topDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             using (FileStream fs = new FileStream(m.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read))
             {
                 foreach (ZipArchiveEntry e in zip.Entries)
                 {
-                    if (e.FullName.EndsWith("/")) continue;
+                    if (r.Cancelled) return;
+                    string name = e.FullName.Replace('\\', '/').TrimStart('/');
+                    int slash = name.IndexOf('/');
+                    string top = slash < 0 ? name : name.Substring(0, slash);
+                    bool isDir = slash >= 0;
+                    if (top.Length > 0 && (topSize.Count < 10000 || topSize.ContainsKey(top)))
+                    {
+                        long sz; topSize.TryGetValue(top, out sz);
+                        topSize[top] = sz + (name.EndsWith("/") ? 0 : e.Length);
+                        if (isDir) topDirs.Add(top);
+                    }
+                    if (name.Length == 0 || name.EndsWith("/")) continue;
                     count++; total += e.Length;
                 }
             }
             string text = Plural(count, "file") + "  (" + FileMeta.Bytes(total) + " uncompressed)";
-            r.Host.Post(r, delegate { m.Contains = text; r.Host.OnMetaChanged(m); });
+
+            List<string> names = new List<string>(topSize.Keys);
+            names.Sort(delegate(string a, string b)
+            {
+                bool da = topDirs.Contains(a), db = topDirs.Contains(b);
+                return da != db ? (da ? -1 : 1) : string.Compare(a, b, StringComparison.CurrentCultureIgnoreCase);
+            });
+            List<FileMeta.Entry> peek = new List<FileMeta.Entry>();
+            foreach (string n in names)
+            {
+                if (peek.Count == PeekItems) break;
+                peek.Add(new FileMeta.Entry(n, topDirs.Contains(n), FileMeta.Bytes(topSize[n])));
+            }
+            string title = names.Count > PeekItems ? "Inside  (first " + PeekItems + " of " + names.Count.ToString("N0") + ")" : "Inside";
+            r.Host.Post(r, delegate
+            {
+                m.Contains = text;
+                if (peek.Count > 0) { m.Entries = peek; m.EntriesTitle = title; }
+                r.Host.OnMetaChanged(m);
+            });
         }
 
         static void FolderStats(LoadRequest r, FileMeta m)
         {
             long files = 0, dirs = 0, bytes = 0; int direct = 0, tick = 0;
+            List<FileSystemInfo> recent = new List<FileSystemInfo>();   // the newest few top-level items
             bool partial = false, top = true;
             Stopwatch sw = Stopwatch.StartNew();
             long lastPost = 0;
@@ -308,7 +348,11 @@ namespace Glance
                 {
                     foreach (FileSystemInfo e in new DirectoryInfo(dir).EnumerateFileSystemInfos())
                     {
-                        if (top) direct++;
+                        if (top)
+                        {
+                            direct++;
+                            if ((e.Attributes & (FileAttributes.Hidden | FileAttributes.System)) == 0) KeepNewest(recent, e);
+                        }
                         if ((e.Attributes & FileAttributes.Directory) != 0)
                         {
                             dirs++;
@@ -329,7 +373,20 @@ namespace Glance
                 {
                     top = false;
                     string contains = direct == 0 ? "Empty" : Plural(direct, "item");
-                    r.Host.Post(r, delegate { m.Contains = contains; r.Host.OnMetaChanged(m); });
+                    List<FileMeta.Entry> peek = new List<FileMeta.Entry>();
+                    foreach (FileSystemInfo e in recent)
+                    {
+                        bool isDir = (e.Attributes & FileAttributes.Directory) != 0;
+                        string when = FileMeta.Short(e.LastWriteTime);
+                        string detail = isDir ? when : FileMeta.Bytes(((FileInfo)e).Length) + "  ·  " + when;
+                        peek.Add(new FileMeta.Entry(e.Name, isDir, detail));
+                    }
+                    r.Host.Post(r, delegate
+                    {
+                        m.Contains = contains;
+                        if (peek.Count > 0) { m.Entries = peek; m.EntriesTitle = "Recently changed"; }
+                        r.Host.OnMetaChanged(m);
+                    });
                 }
                 else if (sw.ElapsedMilliseconds - lastPost > 200)
                 {
@@ -342,6 +399,17 @@ namespace Glance
                 ? "More than " + FileMeta.Bytes(bytes) + "  ·  " + files.ToString("N0") + "+ files"
                 : FileMeta.Bytes(bytes) + "  ·  " + Plural(files, "file") + (dirs > 0 ? ", " + Plural(dirs, "folder") : "");
             r.Host.Post(r, delegate { m.FolderSize = size; r.Host.OnMetaChanged(m); });
+        }
+
+        /// <summary>Keeps the list at the PeekItems most recently modified entries, newest first.</summary>
+        static void KeepNewest(List<FileSystemInfo> list, FileSystemInfo e)
+        {
+            DateTime t = e.LastWriteTimeUtc;
+            int i = 0;
+            while (i < list.Count && list[i].LastWriteTimeUtc >= t) i++;
+            if (i >= PeekItems) return;
+            list.Insert(i, e);
+            if (list.Count > PeekItems) list.RemoveAt(list.Count - 1);
         }
 
         static string Plural(long n, string noun)

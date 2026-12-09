@@ -38,7 +38,9 @@ For scripts: `Glance.exe --install [--no-startup] [--no-start]` and `Glance.exe 
 | HTML | A reader view: title, headings, lists, tables and code. Pages that are all script fall back to their source |
 | Google Drive shortcuts (`.gdoc`, `.gsheet`, `.gslides`, ...) | The info card, with the Google account and the document's link |
 | Text and source code (and unknown extensions that turn out to be text) | Monospaced, with line numbers |
-| Everything else: apps, archives, folders, drives | An info card: large icon, kind, size, dates, location; folder totals; drive capacity |
+| Folders | An info card with totals and the 8 most recently changed items inside |
+| Zip archives (also .jar, .nupkg, .vsix, .epub, .apk) | An info card with file count, uncompressed size, and what sits at the top level. Only the archive's index is read: nothing is extracted or decompressed |
+| Everything else: apps, other archives, drives | An info card: large icon, kind, size, dates, location; drive capacity |
 | Programs, drivers, installers | The info card also shows who signed the file and whether it is intact |
 | Anything downloaded from the internet | The info card notes the site it came from |
 
@@ -60,6 +62,30 @@ SVG, HTML and Office previews are drawn by Glance from the file's text and shape
 Office. Scripts, macros, animations, links, embedded objects, external images, stylesheets and fonts are never run,
 opened or downloaded, and XML entity expansion is bounded with external entities refused. A document that will not
 parse falls back to its source text, the Windows thumbnail, or the info card.
+
+## Keys while a preview is open
+
+Explorer keeps keyboard focus the whole time, so its own keys still act on the selected file.
+
+| Key | What happens |
+| --- | --- |
+| Space or Esc | Close the preview |
+| Arrow keys, Home, End | Move Explorer's selection; the preview follows |
+| Enter | Open the file (Explorer does this); the preview closes |
+| Ctrl+Enter | Choose which app to open it with |
+| Ctrl+C | Copy the file (Explorer does this) |
+| Ctrl+Shift+C | Copy the full path, in quotes |
+| Ctrl+Alt+C | Copy the text shown in a text preview |
+| Delete | Send to the Recycle Bin (Explorer does this); the preview moves on to the next file |
+| F2 | Rename (Explorer does this); the preview closes so the name box is visible |
+| Alt+R / Alt+Shift+R | Rotate a JPEG, PNG or BMP picture right / left, without losing quality |
+
+You can also drag the preview (the picture or text, or the file name in its title bar) into a mail, a chat or another folder,
+just as if you were dragging the file. It always copies, never moves.
+
+Rotating a JPEG only changes its orientation tag, as the Photos app does, so rotating it back restores the
+original file exactly. PNG and BMP pixels are turned and saved losslessly. The new file is written next to the
+original and swapped in only when complete. Read-only and online-only files are left alone.
 
 ## Startup cost
 
@@ -105,13 +131,14 @@ Compiling needs `Windows.winmd` from any Windows 10/11 SDK; running does not.
 | --- | --- |
 | `KeyHook.cs` | Low-level keyboard hook on its own thread; decides in microseconds whether Space is ours |
 | `ExplorerSelection.cs` | Finds the selected item in the active Explorer tab or on the desktop |
-| `Loader.cs` | Background loading: file facts, kind detection, text reading, folder totals |
+| `Loader.cs` | Background loading: file facts, kind detection, text reading, folder totals and peeks, zip index |
 | `Pdf.cs` | PDF session and view (Windows.Data.Pdf) |
 | `Views.cs` | Info card, image and text views |
 | `DocViews.cs` | Reflowed document view (Word, PowerPoint, HTML) and spreadsheet grid (Excel) |
 | `Readers.cs` | Office (OOXML) and HTML readers, Google Drive shortcuts |
 | `Svg.cs` | SVG parser and GDI+ renderer |
-| `PreviewForm.cs` | The non-activating preview window |
+| `PreviewForm.cs` | The non-activating preview window, its keys, copy and drag-out |
+| `Rotate.cs` | Lossless quarter-turn rotation (Windows.Graphics.Imaging) |
 | `Trust.cs` | Authenticode signature check (embedded and catalog) and Mark of the Web |
 | `Program.cs` | Entry point, tray icon, startup toggle |
 | `Setup.cs` | Per-user install, upgrade and uninstall, and the install window |

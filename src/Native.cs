@@ -116,9 +116,54 @@ namespace Glance
         [DllImport("gdi32.dll")] public static extern int GetObject(IntPtr obj, int cb, out DIBSECTION ds);
         [DllImport("kernel32.dll")] public static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SHGetFileInfo(string path, uint attrs, ref SHFILEINFO info, int cb, uint flags);
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct OPENASINFO { public string pcszFile, pcszClass; public int oaifInFlags; }
+        public const int OAIF_ALLOW_REGISTRATION = 1, OAIF_REGISTER_EXT = 2, OAIF_EXEC = 4;
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SHOpenWithDialog(IntPtr owner, ref OPENASINFO info);
         [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] public static extern int AssocQueryString(int flags, int str, string assoc, string extra, StringBuilder sb, ref uint cch);
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
         static extern int SHCreateItemFromParsingName(string path, IntPtr bc, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IShellItemImageFactory factory);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true, EntryPoint = "SHCreateItemFromParsingName")]
+        static extern int SHCreateShellItem(string path, IntPtr bc, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IShellItem item);
+
+        [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellItem
+        {
+            [PreserveSig] int BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+            [PreserveSig] int GetParent(out IntPtr ppsi);
+            [PreserveSig] int GetDisplayName(int sigdnName, out IntPtr ppszName);
+            [PreserveSig] int GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+            [PreserveSig] int Compare(IntPtr psi, uint hint, out int piOrder);
+        }
+
+        [DllImport("shell32.dll")] static extern int SHDoDragDrop(IntPtr hwnd, IntPtr dataObject, IntPtr dropSource, uint okEffects, out uint effect);
+        public const uint DROPEFFECT_COPY = 1, DROPEFFECT_LINK = 4;
+
+        /// <summary>
+        /// Drags a file exactly as Explorer would: the shell builds the data (every format mail, chat and browser
+        /// windows look for) and the drag picture. Runs a modal drag loop on the calling (STA, UI) thread.
+        /// </summary>
+        public static bool ShellDragFile(IntPtr hwnd, string path, uint okEffects)
+        {
+            Guid iidItem = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+            Guid bhidDataObject = new Guid("b8c0bd9f-ed24-455c-83e6-d5390c4fe8c4");
+            Guid iidDataObject = new Guid("0000010e-0000-0000-c000-000000000046");
+            IShellItem item;
+            if (SHCreateShellItem(path, IntPtr.Zero, ref iidItem, out item) != 0 || item == null) return false;
+            IntPtr data = IntPtr.Zero;
+            try
+            {
+                if (item.BindToHandler(IntPtr.Zero, ref bhidDataObject, ref iidDataObject, out data) != 0 || data == IntPtr.Zero) return false;
+                uint effect;
+                return SHDoDragDrop(hwnd, data, IntPtr.Zero, okEffects, out effect) >= 0;
+            }
+            finally
+            {
+                if (data != IntPtr.Zero) Marshal.Release(data);
+                Marshal.ReleaseComObject(item);
+            }
+        }
 
         [ComImport, Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IShellItemImageFactory
