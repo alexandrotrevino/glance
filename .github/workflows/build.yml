@@ -1,0 +1,90 @@
+# Builds Glance on a clean Windows machine for every push and pull request.
+# Pushing a tag like v1.2.3 also publishes a GitHub release with:
+#   - Glance.exe
+#   - SHA256SUMS.txt                  (check with: Get-FileHash Glance.exe)
+#   - a signed build-provenance attestation, which proves the exe was built by this workflow from this
+#     commit (check with: gh attestation verify Glance.exe --repo alexandrotrevino/glance)
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write        # create the release (tags only)
+      id-token: write        # sign the provenance attestation (tags only)
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Work out the version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = '0.0.0'
+          if ($env:GITHUB_REF -like 'refs/tags/v*') { $v = $env:GITHUB_REF_NAME.Substring(1) }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Version ${{ steps.ver.outputs.version }}
+
+      - name: Smoke test
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          # Renders the info card for a Windows program and the text view for a file, without showing a window.
+          $out = Join-Path $env:RUNNER_TEMP 'snap'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          foreach ($f in @("$env:WINDIR\notepad.exe", (Resolve-Path README.md).Path)) {
+            $png = Join-Path $out ((Split-Path $f -Leaf) + '.png')
+            $p = Start-Process .\bin\Glance.exe -ArgumentList @('--snapshot', "`"$f`"", "`"$png`"") -Wait -PassThru
+            if ($p.ExitCode -ne 0 -or -not (Test-Path $png)) { throw "snapshot of $f failed" }
+            "ok: $f"
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: snapshots
+          path: ${{ runner.temp }}/snap
+          if-no-files-found: ignore
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash bin\Glance.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$h  Glance.exe" | Set-Content -Encoding ascii bin\SHA256SUMS.txt
+          Get-Content bin\SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Glance-${{ steps.ver.outputs.version }}
+          path: |
+            bin/Glance.exe
+            bin/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: bin/Glance.exe
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME bin\Glance.exe bin\SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --title "Glance $env:GITHUB_REF_NAME" --generate-notes

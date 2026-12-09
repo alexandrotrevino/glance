@@ -328,11 +328,16 @@ namespace Glance
 
         const TextFormatFlags Plain = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
 
+        /// <summary>Types where "Open" means "run this program", so the button says so. (Scripts keep "Open with Windows Script Host", which already says it.)</summary>
+        static readonly System.Collections.Generic.HashSet<string> RunsCode = new System.Collections.Generic.HashSet<string>(
+            "exe com scr cpl msi msp bat cmd hta pif appref-ms".Split(' '), StringComparer.OrdinalIgnoreCase);
+
         string OpenLabel
         {
             get
             {
                 FileMeta m = view.Meta;
+                if (!m.IsDir && RunsCode.Contains(System.IO.Path.GetExtension(m.Path).TrimStart('.'))) return "Run";
                 return m.IsDir || string.IsNullOrEmpty(m.OpenWith) ? "Open" : "Open with " + m.OpenWith;
             }
         }
