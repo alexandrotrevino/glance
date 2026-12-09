@@ -192,7 +192,7 @@ namespace Glance
 
     sealed class PdfView : ScrollView
     {
-        public const float MarginDips = 14f;
+        public const float MarginDips = 18f;
         readonly PdfSession session;
         int currentPage = 1;
 
@@ -230,7 +230,7 @@ namespace Glance
         public override void Paint(Graphics g, Rectangle r)
         {
             Viewport = r;
-            int m = T.S(MarginDips), gap = T.S(12), pw = r.Width - 2 * m;
+            int m = T.S(MarginDips), gap = T.S(16), pw = r.Width - 2 * m;
             int n = session.PageCount;
 
             long total = m;
@@ -254,15 +254,17 @@ namespace Glance
                 else if (first >= 0) break;
                 y += ph + gap;
             }
+            using (SolidBrush well = new SolidBrush(T.Well)) g.FillRectangle(well, r);
             if (first < 0) return;
             session.Want(first, last, pw);   // must precede Get: it pins these pages in the cache
 
             g.SetClip(r);
-            using (Pen edge = new Pen(Color.FromArgb(T.Dark ? 70 : 40, 0, 0, 0)))
+            using (Pen edge = new Pen(Color.FromArgb(T.Dark ? 60 : 22, 0, 0, 0)))
             {
                 for (int i = first; i <= last; i++)
                 {
                     Rectangle pr = rects[i - first];
+                    T.DropShadow(g, pr, T.S(2));   // pages float on the backdrop like paper
                     g.FillRectangle(Brushes.White, pr);
                     Bitmap b = session.Get(i);
                     if (b != null)
