@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- Glance app icon, drawn on the 16 px grid for the tray and other small sizes. -->
+  <rect x="0.5" y="0.5" width="15" height="15" rx="3.5" fill="#E8C0D3"/>
+  <path d="M3 6V3h3M10 3h3v3M13 10v3h-3M6 13H3v-3" fill="none" stroke="#4A1E3A" stroke-width="2" stroke-linecap="square"/>
+  <rect x="6" y="6" width="4" height="4" rx="1" fill="#4A1E3A"/>
+</svg>

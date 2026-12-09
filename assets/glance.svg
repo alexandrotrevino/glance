@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Glance app icon: focus brackets locking onto a sharp point, with the blurred point behind it.
+       No filters: the blur is a radial gradient, so Glance's own SVG renderer draws it the same way. -->
+  <defs>
+    <radialGradient id="halo" cx="128" cy="128" r="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#B86E94" stop-opacity="0.95"/>
+      <stop offset="0.35" stop-color="#B86E94" stop-opacity="0.7"/>
+      <stop offset="0.7" stop-color="#B86E94" stop-opacity="0.2"/>
+      <stop offset="1" stop-color="#B86E94" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="10" y="10" width="236" height="236" rx="56" fill="#E8C0D3"/>
+  <circle cx="128" cy="128" r="84" fill="url(#halo)"/>
+  <g fill="none" stroke="#4A1E3A" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M56 100V56h44"/>
+    <path d="M156 56h44v44"/>
+    <path d="M200 156v44h-44"/>
+    <path d="M100 200H56v-44"/>
+  </g>
+  <circle cx="128" cy="128" r="26" fill="#4A1E3A"/>
+</svg>

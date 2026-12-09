@@ -295,39 +295,44 @@ namespace Glance
         }
     }
 
+    /// <summary>
+    /// The app icon, drawn from assets\glance.svg (and assets\glance-small.svg at tray sizes), which build.ps1
+    /// embeds as resources. The same drawing feeds the tray, the setup window and the exe's .ico.
+    /// </summary>
     static class AppIcon
     {
+        const int SmallMax = 20;   // up to here the 16 px grid version is sharper than the scaled-down large one
+        static SvgDocument large, small;
+
+        static SvgDocument Doc(bool tiny)
+        {
+            SvgDocument d = tiny ? small : large;
+            if (d != null) return d;
+            string name = tiny ? "Glance.icon-small.svg" : "Glance.icon.svg";
+            using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
+            {
+                if (s == null) throw new InvalidOperationException("Missing icon resource " + name);
+                d = SvgDocument.Load(s);
+            }
+            if (tiny) small = d; else large = d;
+            return d;
+        }
+
         public static Bitmap Draw(int size)
         {
             Bitmap b = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+            using (Bitmap src = Doc(size <= SmallMax).Render(size, size))
             using (Graphics g = Graphics.FromImage(b))
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                float s = size;
-                RectangleF r = new RectangleF(s * 0.04f, s * 0.04f, s * 0.92f, s * 0.92f);
-                using (GraphicsPath p = Theme.RoundRect(Rectangle.Round(r), (int)(s * 0.22f)))
-                using (LinearGradientBrush lg = new LinearGradientBrush(r, Color.FromArgb(64, 148, 255), Color.FromArgb(124, 92, 246), 55f))
-                    g.FillPath(lg, p);
-                // an eye: almond outline with a pupil
-                using (GraphicsPath eye = new GraphicsPath())
-                using (Pen pen = new Pen(Color.White, Math.Max(1.2f, s * 0.075f)))
-                {
-                    float cx = s / 2f, cy = s / 2f, w = s * 0.30f, h = s * 0.27f;
-                    eye.AddBezier(cx - w, cy, cx - w * 0.45f, cy - h, cx + w * 0.45f, cy - h, cx + w, cy);
-                    eye.AddBezier(cx + w, cy, cx + w * 0.45f, cy + h, cx - w * 0.45f, cy + h, cx - w, cy);
-                    pen.LineJoin = LineJoin.Round;
-                    g.DrawPath(pen, eye);
-                    float pr = s * 0.095f;
-                    g.FillEllipse(Brushes.White, cx - pr, cy - pr, pr * 2, pr * 2);
-                }
+                g.CompositingMode = CompositingMode.SourceCopy;
+                g.DrawImageUnscaled(src, 0, 0);
             }
             return b;
         }
 
         public static void WriteIco(string path)
         {
-            int[] sizes = { 16, 24, 32, 48, 64, 256 };
+            int[] sizes = { 16, 20, 24, 32, 40, 48, 64, 256 };
             byte[][] pngs = new byte[sizes.Length][];
             for (int i = 0; i < sizes.Length; i++)
                 using (Bitmap b = Draw(sizes[i]))
