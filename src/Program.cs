@@ -36,10 +36,30 @@ namespace Glance
             if (cmd == "--snapshot" && args.Length > 2) return Snapshot(args);
             if (cmd == "--ztest" && args.Length > 2) return ZTest(args[1], args[2]);
 
+            if (cmd == "--install")
+            {
+                string err = Setup.Install(Array.IndexOf(args, "--no-startup") < 0);
+                if (err != null) { Console.Error.WriteLine(err); return 1; }
+                if (Array.IndexOf(args, "--no-start") < 0) Setup.StartInstalled();
+                return 0;
+            }
+            if (cmd == "--uninstall")
+            {
+                Setup.Uninstall();
+                if (Array.IndexOf(args, "--quiet") < 0)
+                    MessageBox.Show("Glance has been removed.", "Glance", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return 0;
+            }
+
+            // Opened from a download or build folder: offer to install, or hand over to the installed copy.
+            // Shift held while opening, or --portable, runs this copy as it is.
+            bool portable = cmd == "--portable" || (Control.ModifierKeys & Keys.Shift) != 0;
+            if (!portable && !Setup.IsInstalledCopy && !Setup.FromElsewhere()) return 0;
+
             bool created;
             using (Mutex mutex = new Mutex(true, MutexName, out created))
             {
-                if (!created) return 0;
+                if (!created) { Setup.SignalShow(); return 0; }
                 Application.Run(new App());
             }
             return 0;
@@ -167,7 +187,7 @@ namespace Glance
         readonly KeyHook hook = new KeyHook();
         readonly NotifyIcon tray = new NotifyIcon();
         readonly System.Windows.Forms.Timer trimTimer = new System.Windows.Forms.Timer();
-        readonly EventWaitHandle exitEvent;
+        readonly EventWaitHandle exitEvent, showEvent;
         PreviewForm form;
         MenuItem startupItem;
 
@@ -189,7 +209,7 @@ namespace Glance
             startupItem = new MenuItem("Start with Windows", delegate { SetStartup(!StartupEnabled()); });
             ContextMenu menu = new ContextMenu(new[]
             {
-                new MenuItem("Glance — press Space in File Explorer") { Enabled = false },
+                new MenuItem("Glance " + Setup.Short(Setup.ThisVersion) + " — press Space in File Explorer") { Enabled = false },
                 new MenuItem("-"),
                 startupItem,
                 new MenuItem("Exit", delegate { ExitThread(); })
@@ -200,6 +220,10 @@ namespace Glance
             using (Bitmap b = AppIcon.Draw(SystemInformation.SmallIconSize.Width)) tray.Icon = Icon.FromHandle(b.GetHicon());
             tray.Visible = true;
 
+            // Opening Glance again (Start menu, or the exe) while it runs: say where it is instead of doing nothing.
+            showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Setup.ShowEventName);
+            WaitForShow();
+
             exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ExitEventName);
             ThreadPool.RegisterWaitForSingleObject(exitEvent, delegate { ui.Post(delegate { ExitThread(); }, null); }, null, -1, true);
 
@@ -207,6 +231,20 @@ namespace Glance
             trimTimer.Interval = 3000;
             trimTimer.Tick += delegate { trimTimer.Stop(); Trim(); };
             trimTimer.Start();
+        }
+
+        void WaitForShow()
+        {
+            ThreadPool.RegisterWaitForSingleObject(showEvent, delegate
+            {
+                ui.Post(delegate
+                {
+                    tray.ShowBalloonTip(5000, "Glance is running",
+                        "Select a file in File Explorer and press Space to preview it. Glance lives here in the notification area.",
+                        ToolTipIcon.None);
+                }, null);
+                WaitForShow();
+            }, null, -1, true);
         }
 
         void OnSpace(IntPtr explorer)

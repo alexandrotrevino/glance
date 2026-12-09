@@ -25,15 +25,15 @@ namespace Glance
     /// </summary>
     static class Loader
     {
-        enum Kind { None, Text, Pdf, Generic }
+        enum Kind { None, Text, Pdf, Svg, Html, Office, Generic }
 
         const int FolderBudgetMs = 4000;
 
         static readonly HashSet<string> TextExts = Set(
-            "txt md markdown log ini cfg conf config json jsonc json5 xml yaml yml toml csv tsv html htm xhtml css scss sass less " +
+            "txt md markdown log ini cfg conf config json jsonc json5 xml yaml yml toml csv tsv css scss sass less " +
             "js mjs cjs ts tsx jsx py pyw rb php java c h cpp hpp cc cxx hh cs go rs swift kt kts sh bash zsh fish ps1 psm1 psd1 " +
             "bat cmd sql r lua pl pm vb vbs fs fsx dart gradle properties gitignore gitattributes gitmodules editorconfig env tex bib rst " +
-            "srt vtt svg xaml csproj vbproj fsproj sln props targets resx reg inf nfo diff patch lock cmake mk vue svelte astro " +
+            "srt vtt xaml csproj vbproj fsproj sln props targets resx reg inf nfo diff patch lock cmake mk vue svelte astro " +
             "tf hcl proto graphql gql asm s m mm ipynb plist manifest nuspec http rc def el clj scala hs ml erl ex exs jl nim zig");
 
         static readonly HashSet<string> NoPreviewExts = Set(
@@ -89,23 +89,65 @@ namespace Glance
 
         static Kind Decide(FileMeta m, string ext)
         {
+            // Google Drive shortcuts hold no content, only a link: describe them on the card.
+            if (m.Exists && !m.IsDir && GoogleDrive.Handles(ext)) { GoogleDrive.Describe(m, ext); return Kind.None; }
             // Online-only cloud files are never read: that would silently download them.
             if (!m.Exists || m.IsDir || m.OnlineOnly || m.Size <= 0) return Kind.None;
             if (ext.Equals("pdf", StringComparison.OrdinalIgnoreCase)) return Kind.Pdf;
+            if (ext.Equals("ai", StringComparison.OrdinalIgnoreCase) || ext.Equals("ait", StringComparison.OrdinalIgnoreCase))
+            {
+                // Illustrator saves a full PDF inside the file unless "Create PDF Compatible File" was turned off.
+                if (StartsWith(m.Path, new byte[] { 0x25, 0x50, 0x44, 0x46, 0x2D })) return Kind.Pdf;   // "%PDF-"
+                m.Note = "Saved without PDF compatibility, so only Illustrator can show it";
+                return Kind.Generic;
+            }
+            if (ext.Equals("svg", StringComparison.OrdinalIgnoreCase) || ext.Equals("svgz", StringComparison.OrdinalIgnoreCase)) return Kind.Svg;
+            if (HtmlReader.Exts.Contains(ext)) return Kind.Html;
+            if (OfficeReader.Handles(ext))
+            {
+                // Password-protected Office files are not zip packages but encrypted compound files.
+                if (StartsWith(m.Path, new byte[] { 0xD0, 0xCF, 0x11, 0xE0 })) { m.Note = "Password-protected, so only Office can open it"; return Kind.Generic; }
+                return Kind.Office;
+            }
             if (TextExts.Contains(ext)) return Kind.Text;
             if (NoPreviewExts.Contains(ext)) return Kind.None;
             return Kind.Generic;
         }
 
+        static bool StartsWith(string path, byte[] want)
+        {
+            try
+            {
+                byte[] got = new byte[want.Length];
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    if (fs.Read(got, 0, got.Length) != got.Length) return false;
+                for (int i = 0; i < want.Length; i++) if (got[i] != want[i]) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
         static View Build(LoadRequest r, FileMeta m, Kind kind, string ext)
         {
             View v = null;
-            if (kind == Kind.Pdf)
+            switch (kind)
             {
-                try { v = PdfLoader.Open(r, m); } catch { }
-                return v ?? Thumbnail(r, m);
+                case Kind.Pdf:
+                    try { v = PdfLoader.Open(r, m); } catch { }
+                    return v ?? Thumbnail(r, m);
+                case Kind.Text:
+                    return TextLoader.Load(m) ?? Thumbnail(r, m);
+                case Kind.Svg:
+                    // If the drawing cannot be parsed, its source is still worth seeing.
+                    try { v = SvgLoader.Load(r, m, ext); } catch { }
+                    return v ?? (ext.Equals("svg", StringComparison.OrdinalIgnoreCase) ? TextLoader.Load(m) : null) ?? Thumbnail(r, m);
+                case Kind.Html:
+                    try { v = HtmlReader.Load(r, m); } catch { }
+                    return v ?? TextLoader.Load(m);
+                case Kind.Office:
+                    try { v = OfficeReader.Load(r, m, ext); } catch { }
+                    return v ?? Thumbnail(r, m);
             }
-            if (kind == Kind.Text) return TextLoader.Load(m) ?? Thumbnail(r, m);
             v = Thumbnail(r, m);
             if (v == null && !MediaExts.Contains(ext)) v = TextLoader.Load(m);   // unknown extension: sniff it
             return v;
