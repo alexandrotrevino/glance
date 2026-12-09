@@ -17,6 +17,7 @@ namespace Glance
 
         // Filled in later, as they become known.
         public string Dimensions, Duration, Contains, FolderSize, Note, Signature, Origin;
+        public List<KeyValuePair<string, string>> Extra;   // kind-specific facts, e.g. a Google Drive file's account and link
         public long DriveTotal, DriveFree;
         public string DriveFormat;
 
@@ -55,6 +56,7 @@ namespace Glance
                 Add(r, "Dimensions", Dimensions);
                 Add(r, "Duration", Duration);
                 Add(r, "Contains", Contains);
+                if (Extra != null) foreach (KeyValuePair<string, string> kv in Extra) Add(r, kv.Key, kv.Value);
             }
             Add(r, "Modified", When(Modified));
             Add(r, "Created", When(Created));
