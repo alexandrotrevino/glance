@@ -180,6 +180,10 @@ namespace Glance
             hook.SpacePressed = delegate(IntPtr fg) { ui.Post(delegate { OnSpace(fg); }, null); };
             hook.CloseRequested = delegate { ui.Post(delegate { if (form != null) form.ClosePreview(); }, null); };
             hook.SelectionMayHaveChanged = delegate { ui.Post(delegate { if (form != null) form.Nudge(); }, null); };
+            hook.OpenWithRequested = delegate { ui.Post(delegate { if (form != null) form.OpenWith(); }, null); };
+            hook.CopyPathRequested = delegate { ui.Post(delegate { if (form != null) form.CopyPath(); }, null); };
+            hook.CopyTextRequested = delegate { ui.Post(delegate { if (form != null) form.CopyText(); }, null); };
+            hook.RotateRequested = delegate(bool clockwise) { ui.Post(delegate { if (form != null) form.Rotate(clockwise); }, null); };
             hook.Start();
 
             startupItem = new MenuItem("Start with Windows", delegate { SetStartup(!StartupEnabled()); });

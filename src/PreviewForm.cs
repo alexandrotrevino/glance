@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO;
 using System.Windows.Forms;
 
 namespace Glance
@@ -41,6 +42,9 @@ namespace Glance
         int hot;       // 0 none, 1 open, 2 close
         int pressed;   // which button the mouse went down on
         bool viewCapture;
+        Point dragFrom; bool dragArmed;   // a press on the preview body that may turn into dragging the file out
+        string toast; readonly Timer toastTimer = new Timer();
+        bool rotating;
 
         // Window animation. The laid-out position is 'target'; while opening, the window sits a little below it.
         readonly Stopwatch animClock = new Stopwatch();
@@ -63,6 +67,7 @@ namespace Glance
             pollTimer.Interval = PollMs; pollTimer.Tick += delegate { Follow(); };
             nudgeTimer.Interval = 45; nudgeTimer.Tick += delegate { nudgeTimer.Stop(); Follow(); };
             fadeTimer.Interval = 10; fadeTimer.Tick += delegate { Animate(); };
+            toastTimer.Interval = 1400; toastTimer.Tick += delegate { toastTimer.Stop(); toast = null; Invalidate(); };
 
             IntPtr h = Handle;   // create the handle now so background threads can post to us
             int round = 2;
@@ -124,8 +129,10 @@ namespace Glance
             gen++;
             if (req != null) req.Cancelled = true;
             showTimer.Stop(); graceTimer.Stop(); stallTimer.Stop(); pollTimer.Stop(); nudgeTimer.Stop(); fadeTimer.Stop();
-            if (hook != null) hook.PreviewVisible = false;
+            if (hook != null) { hook.PreviewVisible = false; hook.RotatableShowing = false; }
             currentPath = null;
+            dragArmed = false;
+            toastTimer.Stop(); toast = null;
             hot = 0; pressed = 0;
             if (viewCapture) { viewCapture = false; Capture = false; }
             opening = false;
@@ -274,6 +281,7 @@ namespace Glance
                 old.Dispose();
                 if (om != pendingMeta && (v == null || om != v.Meta)) om.Dispose();
             }
+            if (hook != null) hook.RotatableShowing = v is ImageView && ImageRotate.CanRotate(v.Meta);
             if (v == null) return;
             showTimer.Stop();
             v.Host = this;
@@ -460,6 +468,33 @@ namespace Glance
 
             if (!rcOpen.IsEmpty) PaintOpenButton(g);
             PaintCloseButton(g);
+            if (toast != null) PaintToast(g);
+        }
+
+        /// <summary>A short confirmation ("Path copied") floating near the bottom edge.</summary>
+        void PaintToast(Graphics g)
+        {
+            Size ts = TextRenderer.MeasureText(toast, T.Label, Size.Empty, Plain);
+            int w = ts.Width + T.S(28), h = T.S(32);
+            Rectangle r = new Rectangle((ClientSize.Width - w) / 2, ClientSize.Height - FooterH - h - T.S(14), w, h);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath p = Theme.RoundRect(r, h / 2))
+            using (SolidBrush b = new SolidBrush(T.Chrome))
+            using (Pen pen = new Pen(T.Line))
+            {
+                g.FillPath(b, p);
+                g.DrawPath(pen, p);
+            }
+            g.SmoothingMode = SmoothingMode.Default;
+            TextRenderer.DrawText(g, toast, T.Label, r, T.Text,
+                Plain | TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine);
+        }
+
+        void Toast(string text)
+        {
+            toast = text;
+            toastTimer.Stop(); toastTimer.Start();
+            Invalidate();
         }
 
         /// <summary>A Windows 11 style standard button: a subtly raised fill with a hairline edge, darker when pressed.</summary>
@@ -509,6 +544,11 @@ namespace Glance
             int h = rcOpen.Contains(e.Location) ? 1 : rcClose.Contains(e.Location) ? 2 : 0;
             if (h != hot) { hot = h; Invalidate(); }
             if (viewCapture) view.MouseMove(e.Location);
+            else if (dragArmed && (e.Button & MouseButtons.Left) != 0)
+            {
+                Size ds = SystemInformation.DragSize;
+                if (Math.Abs(e.X - dragFrom.X) > ds.Width / 2 || Math.Abs(e.Y - dragFrom.Y) > ds.Height / 2) DragOut();
+            }
             else if (pressed == 0) view.Hover(e.Location);
         }
 
@@ -523,11 +563,13 @@ namespace Glance
             if (view == null || !active || e.Button != MouseButtons.Left) return;
             int h = rcOpen.Contains(e.Location) ? 1 : rcClose.Contains(e.Location) ? 2 : 0;
             if (h != 0) { pressed = h; hot = h; Capture = true; Invalidate(); return; }
-            if (view.MouseDown(e.Location)) { viewCapture = true; Capture = true; }
+            if (view.MouseDown(e.Location)) { viewCapture = true; Capture = true; return; }
+            if (currentPath != null && view.Meta.Exists) { dragArmed = true; dragFrom = e.Location; }
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
+            dragArmed = false;
             if (pressed != 0)
             {
                 // Like any button, it acts on release, and only if the pointer is still over it.
@@ -546,6 +588,113 @@ namespace Glance
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             if (view != null && active) view.Wheel(e.Delta, (ModifierKeys & Keys.Shift) != 0);
+        }
+
+        /// <summary>
+        /// Drags the previewed file out, exactly as if it were dragged from Explorer: into a mail, a chat, another
+        /// folder or an app. The window stays non-activating throughout, so Explorer keeps the keyboard.
+        /// </summary>
+        void DragOut()
+        {
+            dragArmed = false;
+            string p = currentPath;
+            if (p == null) return;
+            DataObject data = new DataObject();
+            data.SetFileDropList(new System.Collections.Specialized.StringCollection { p });
+            data.SetText(p);
+            try { DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link); }
+            catch { }
+        }
+
+        /// <summary>Ctrl+Enter: the Windows "Open with" chooser for the previewed file.</summary>
+        public void OpenWith()
+        {
+            if (!active || currentPath == null) return;
+            string p = currentPath;
+            bool dir = view != null && view.Meta.IsDir;
+            IntPtr owner = Native.GetForegroundWindow();
+            ClosePreview();
+            if (dir)
+            {
+                // Explorer's own Ctrl+Enter on a folder: open it in a new window.
+                try { Process.Start(new ProcessStartInfo("explorer.exe", "\"" + p + "\"") { UseShellExecute = true }); } catch { }
+                return;
+            }
+            // The chooser is modal; give it its own thread so the preview window never stalls behind it.
+            System.Threading.Thread t = new System.Threading.Thread(delegate()
+            {
+                try
+                {
+                    Native.OPENASINFO oi = new Native.OPENASINFO();
+                    oi.pcszFile = p;
+                    oi.oaifInFlags = Native.OAIF_ALLOW_REGISTRATION | Native.OAIF_REGISTER_EXT | Native.OAIF_EXEC;
+                    Native.SHOpenWithDialog(owner, ref oi);
+                }
+                catch { }
+            });
+            t.SetApartmentState(System.Threading.ApartmentState.STA);
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        /// <summary>Ctrl+Shift+C: the full path, in quotes, as Explorer's "Copy as path" gives it.</summary>
+        public void CopyPath()
+        {
+            if (!active || currentPath == null) return;
+            if (SetClipboard("\"" + currentPath + "\"")) Toast("Path copied");
+        }
+
+        /// <summary>Ctrl+Alt+C: the text shown in a text preview.</summary>
+        public void CopyText()
+        {
+            if (!active) return;
+            TextView tv = view as TextView;
+            if (tv == null) { Toast("No text to copy in this preview"); return; }
+            if (SetClipboard(tv.AllText())) Toast(tv.Partial ? "Copied the text shown (the start of the file)" : "Text copied");
+        }
+
+        static bool SetClipboard(string text)
+        {
+            // The clipboard can be briefly held by another program; try a few times rather than fail.
+            for (int i = 0; i < 4; i++)
+            {
+                try { Clipboard.SetDataObject(new DataObject(DataFormats.UnicodeText, text), true); return true; }
+                catch (System.Runtime.InteropServices.ExternalException) { System.Threading.Thread.Sleep(40); }
+            }
+            return false;
+        }
+
+        /// <summary>R / Shift+R: turn the previewed picture a quarter turn, then show it again.</summary>
+        public void Rotate(bool clockwise)
+        {
+            if (!active || rotating || currentPath == null || !(view is ImageView) || !ImageRotate.CanRotate(view.Meta)) return;
+            string p = currentPath;
+            rotating = true;
+            System.Threading.Thread t = new System.Threading.Thread(delegate()
+            {
+                string error = null;
+                try { ImageRotate.Rotate(p, clockwise); }
+                catch (Exception ex)
+                {
+                    Exception inner = ex is AggregateException && ex.InnerException != null ? ex.InnerException : ex;
+                    error = inner is IOException || inner is UnauthorizedAccessException ? inner.Message : "Windows could not rotate this picture.";
+                }
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        rotating = false;
+                        if (!active || !string.Equals(p, currentPath, StringComparison.OrdinalIgnoreCase)) return;
+                        if (error != null) { Toast("Not rotated: " + error); return; }
+                        LoadPath(p);
+                        Toast(clockwise ? "Rotated right" : "Rotated left");
+                    });
+                }
+                catch { rotating = false; }
+            });
+            t.SetApartmentState(System.Threading.ApartmentState.MTA);
+            t.IsBackground = true;
+            t.Start();
         }
 
         void OpenFile()
