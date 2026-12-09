@@ -1,2 +1,3 @@
 # build output (run build.ps1 to recreate)
 bin/
+obj/

@@ -22,6 +22,8 @@ This copies `Glance.exe` to `%LOCALAPPDATA%\Programs\Glance`, adds a per-user st
 | PDF | Scrollable pages, rendered one at a time as they come into view |
 | Text and source code (and unknown extensions that turn out to be text) | Monospaced, with line numbers |
 | Everything else: apps, archives, folders, drives | An info card: large icon, kind, size, dates, location; folder totals; drive capacity |
+| Programs, drivers, installers | The info card also shows who signed the file and whether it is intact |
+| Anything downloaded from the internet | The info card notes the site it came from |
 
 ## Why it stays fast
 
@@ -58,6 +60,10 @@ follows typed letters within 0.9 s (Explorer's type-to-find, e.g. typing "my fil
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
+`-Version 1.2.3` stamps the version; `-Sign` signs the result (see the comments in `build.ps1`).
+Every push is also built on GitHub Actions; tagging `v1.2.3` publishes a release with checksums and a
+build-provenance attestation. See [SECURITY.md](SECURITY.md) for what Glance does on your PC and how to check a download.
+
 Uses the C# compiler included with Windows (`csc.exe`, C# 5) and targets .NET Framework 4.8.
 Compiling needs `Windows.winmd` from any Windows 10/11 SDK; running does not.
 
@@ -69,6 +75,7 @@ Compiling needs `Windows.winmd` from any Windows 10/11 SDK; running does not.
 | `Pdf.cs` | PDF session and view (Windows.Data.Pdf) |
 | `Views.cs` | Info card, image and text views |
 | `PreviewForm.cs` | The non-activating preview window |
+| `Trust.cs` | Authenticode signature check (embedded and catalog) and Mark of the Web |
 | `Program.cs` | Entry point, tray icon, startup toggle |
 
 ## Diagnostics
