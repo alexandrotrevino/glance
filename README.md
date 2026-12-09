@@ -116,6 +116,9 @@ Compiling needs `Windows.winmd` from any Windows 10/11 SDK; running does not.
 | `Program.cs` | Entry point, tray icon, startup toggle |
 | `Setup.cs` | Per-user install, upgrade and uninstall, and the install window |
 
+The app icon is `assets/glance.svg`, with `assets/glance-small.svg` drawn on the 16 px grid for the tray.
+Both are embedded in the exe, which renders them for the tray, the install window and `bin/Glance.ico`.
+
 ## Diagnostics
 
 - `Glance.exe --snapshot <file> <out.png> [--dark|--light]` renders a preview to a PNG without showing a window.

@@ -37,7 +37,9 @@ if (-not $winmd) { throw "Windows SDK metadata (Windows.winmd) not found. Instal
 $refs += "/r:$($winmd.FullName)"
 
 $common = @('/nologo', '/target:winexe', '/optimize+', '/unsafe', '/platform:anycpu', '/nowarn:1701,1702',
-            "/win32manifest:$(Join-Path $root 'src\app.manifest')") + $refs
+            "/win32manifest:$(Join-Path $root 'src\app.manifest')",
+            "/resource:$(Join-Path $root 'assets\glance.svg'),Glance.icon.svg",
+            "/resource:$(Join-Path $root 'assets\glance-small.svg'),Glance.icon-small.svg") + $refs
 $src = @((Join-Path $root 'src\*.cs'), (Join-Path $obj 'Version.cs'))
 
 function Invoke-Csc([string[]]$extra) {
@@ -45,8 +47,10 @@ function Invoke-Csc([string[]]$extra) {
     if ($LASTEXITCODE -ne 0) { throw "Compile failed." }
 }
 
-# Pass 1 builds the exe, which can then draw its own icon; pass 2 embeds that icon.
-if (-not (Test-Path $ico)) {
+# Pass 1 builds the exe, which can then draw its own icon from the embedded SVGs; pass 2 embeds that icon.
+# The .ico is rebuilt whenever either SVG is newer than it.
+$svgs = Get-ChildItem (Join-Path $root 'assets\glance*.svg')
+if (-not (Test-Path $ico) -or ($svgs | Where-Object { $_.LastWriteTimeUtc -gt (Get-Item $ico).LastWriteTimeUtc })) {
     Invoke-Csc @("/out:$exe")
     & $exe --makeicon $ico | Out-Null
     Start-Sleep -Milliseconds 300
