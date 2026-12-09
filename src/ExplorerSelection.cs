@@ -47,6 +47,7 @@ namespace Glance
         static string Query(IntPtr fg)
         {
             string cls = Native.ClassName(fg);
+            if (cls == "#32770") return Settings.Dialogs ? DialogSelection.Get(fg) : null;
             IShellWindows sw = (IShellWindows)Activator.CreateInstance(Type.GetTypeFromCLSID(CLSID_ShellWindows));
             object doc = null;
             try
